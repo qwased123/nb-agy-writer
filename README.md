@@ -17,7 +17,7 @@ NeuroBook 插件（ID：`qwased123.agy-writer`）：通过本机 `agy acp --stdi
 
 ## 前置要求
 
-1. **NeuroBook** `>= 0.17.0`（命令行 `nbook`）
+1. **NeuroBook** `>= 0.18.0`（命令行 `nbook`）
 2. **本机已安装并完成登录认证的 `agy` CLI**（可在终端运行 `agy acp --stdio` 验证）
 3. 从源码构建时需要 **Bun**（以及 **Node.js** 用于 `vue-tsc` 类型检查）
 

@@ -718,7 +718,7 @@ export async function handleMcpRpcMessage(
                 },
                 serverInfo: {
                     name: "neurobook-workspace",
-                    version: "0.4.2",
+                    version: "0.4.3",
                 },
             },
         };
@@ -730,7 +730,7 @@ export async function handleMcpRpcMessage(
 
     if (method === "tools/list") {
         if (worldBridge?.ensureProbed) {
-            await worldBridge.ensureProbed();
+            await worldBridge.ensureProbed(!worldBridge.canonAvailable);
         }
         return {
             jsonrpc: "2.0",
@@ -747,7 +747,7 @@ export async function handleMcpRpcMessage(
         let result;
         if (NB_WORLD_TOOL_NAMES.has(toolName)) {
             if (worldBridge?.ensureProbed) {
-                await worldBridge.ensureProbed();
+                await worldBridge.ensureProbed(!worldBridge.canonAvailable);
             }
             result = await executeNeuroBookWorldTool(worldBridge, toolName, params.arguments);
         } else {

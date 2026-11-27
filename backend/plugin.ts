@@ -154,13 +154,13 @@ export const agyBackendPlugin = plugin.definition([
                     const bridgeRemote = context.remote.use(agyWorldBridgeContract).at("server");
                     let canonAvailable = false;
                     let plotAvailable = false;
-                    let lastProbeAt = 0;
+                    let lastConfirmedProbeAt = 0;
                     let inflightProbe: Promise<void> | null = null;
 
-                    const ensureProbed = async (): Promise<void> => {
+                    const ensureProbed = async (force = false): Promise<void> => {
                         if (canonAvailable && plotAvailable) return;
                         const now = Date.now();
-                        if (lastProbeAt > 0 && now - lastProbeAt < 3000) return;
+                        if (!force && lastConfirmedProbeAt > 0 && now - lastConfirmedProbeAt < 3000) return;
                         if (inflightProbe) return inflightProbe;
                         inflightProbe = (async () => {
                             try {
@@ -168,11 +168,11 @@ export const agyBackendPlugin = plugin.definition([
                                 if (probed.ok) {
                                     canonAvailable = probed.value.canonAvailable;
                                     plotAvailable = probed.value.plotAvailable;
+                                    lastConfirmedProbeAt = Date.now();
                                 }
                             } catch {
-                                // graceful degradation if server bridge or canon is unavailable
+                                // transient failure: do not set cooldown so next tools/list retries immediately
                             } finally {
-                                lastProbeAt = Date.now();
                                 inflightProbe = null;
                             }
                         })();
@@ -252,7 +252,7 @@ export const agyBackendPlugin = plugin.definition([
                 readStickersPromptFallback: () => scanUserStickersPrompt(files, context.signal),
                 detectRulesLoaded: () => detectRulesLoaded(files, context.signal),
                 buildSystemPrompt: async ({customSystemPrompt, stickersPrompt, mcpEnabled}) => {
-                    await worldBridge?.ensureProbed?.();
+                    await worldBridge?.ensureProbed?.(!worldBridge.canonAvailable);
                     return buildWritingSystemPrompt({
                         files,
                         customSystemPrompt,

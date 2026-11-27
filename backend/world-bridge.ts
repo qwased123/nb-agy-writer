@@ -33,11 +33,11 @@ const canonErrors = {canon: CanonFailureSchema};
 const plotErrors = {plot: PlotFailureSchema};
 
 /**
- * Mirror of NeuroBook v0.17.0 internal `nbook.canon/world` remote contract.
+ * Mirror of NeuroBook v0.18.0 internal `nbook.canon/world` remote contract (v2).
  */
 export const canonWorldContractMirror = defineRemoteService({
     id: "nbook.canon/world",
-    version: 1,
+    version: 2,
     provider: "project",
     callers: ["browser", "tui", "server"],
     methods: {
@@ -115,6 +115,7 @@ export const canonWorldContractMirror = defineRemoteService({
                     position: Type.Optional(Type.Unknown()),
                     mode: Mode,
                     audience: Type.Union([Type.Literal("author"), Type.Literal("agent")]),
+                    block: OptStr,
                     view: OptStr,
                 },
                 {additionalProperties: false},
@@ -421,7 +422,7 @@ export type WorldCallResult<T = unknown> =
 export interface WorldBridgeClient {
     readonly canonAvailable: boolean;
     readonly plotAvailable: boolean;
-    ensureProbed?(): Promise<void>;
+    ensureProbed?(force?: boolean): Promise<void>;
     canonCall<T = unknown>(
         method: string,
         params: Record<string, unknown>,
@@ -506,9 +507,13 @@ export const agyServerBridgeEntry = plugin.entry({
                                 context.remote.lookup(canonWorldContractMirror, {project: projectId}),
                                 context.remote.lookup(plotWorldContractMirror, {project: projectId}),
                             ]);
+                            const unavailableStates = new Set(["blocked", "failed", "stopping", "closed"]);
                             const isProvided = (
                                 r: typeof canonRes,
-                            ): boolean => r.ok && r.value.status === "provided";
+                            ): boolean =>
+                                r.ok &&
+                                r.value.status === "provided" &&
+                                !unavailableStates.has(r.value.state);
                             return ok({
                                 canonAvailable: isProvided(canonRes),
                                 plotAvailable: isProvided(plotRes),

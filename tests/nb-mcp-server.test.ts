@@ -10,7 +10,7 @@ import {
     NB_MCP_TOOLS,
     startNeuroBookMcpBridge,
 } from "../backend/nb-mcp-server";
-import {NB_CANON_TOOLS, NB_PLOT_TOOLS} from "../backend/nb-world-tools";
+import {NB_CANON_TOOLS, NB_PLOT_TOOLS, stripRenderedEntryText} from "../backend/nb-world-tools";
 import {buildWritingSystemPrompt} from "../backend/prompt-builder";
 import type {WorldBridgeClient, WorldCallResult} from "../backend/world-bridge";
 
@@ -437,5 +437,367 @@ describe("nb-mcp-server & applyContentToChapter", () => {
         );
         assert.equal((plotRes?.result as {isError?: boolean}).isError, undefined);
         assert.equal(plotCalls[0].method, "ledger");
+    });
+
+    it("strips v0.18.0 agent-rendered tags/decorations safely without swallowing adjacent self-closing tags", () => {
+        const keys = new Map([["hero", "tmp:hero"]]);
+        const input =
+            '气血 <V of="panel.气血" label="气血" />，魔力 <V of="panel.魔力" label="魔力" incomplete>3110</V>，' +
+            '<If test="panel.魔力 > 100" value="true"><Ref id="$hero" name="林渊" /></If>' +
+            '<Image ref="img1" path="/assets/a.png" />';
+        const stripped = stripRenderedEntryText(input, keys);
+        assert.equal(
+            stripped,
+            '气血 <V of="panel.气血" />，魔力 <V of="panel.魔力" />，<If test="panel.魔力 > 100"><Ref id="tmp:hero" /></If><Image ref="img1" />',
+        );
+    });
+
+    it("supports v0.18.0 text[blockId] read/write, custom fields, default components, and canonAvailable gating", async () => {
+        const {files} = createFakeWorkspaceFiles();
+        const canonCalls: Array<{method: string; params: Record<string, unknown>; isWrite: boolean}> = [];
+        const longText = "甲".repeat(8100);
+        const longSource = "原".repeat(8100);
+
+        const mockBridge: WorldBridgeClient = {
+            canonAvailable: true,
+            plotAvailable: true,
+            async canonCall<T = unknown>(
+                method: string,
+                params: Record<string, unknown>,
+                isWrite = false,
+            ): Promise<WorldCallResult<T>> {
+                canonCalls.push({method, params, isWrite});
+                switch (method) {
+                    case "chapters":
+                        return {ok: true, value: {items: [{id: "ch1", index: 1, title: "第一章"}]} as T};
+                    case "components":
+                        return {
+                            ok: true,
+                            value: {
+                                items: [
+                                    {
+                                        id: "nbook.canon.person",
+                                        label: "人物",
+                                        namespace: "character",
+                                        fields: [{id: "性格", label: "性格", kind: "text"}],
+                                    },
+                                    {
+                                        id: "nbook.canon.look",
+                                        label: "形象",
+                                        namespace: "look",
+                                        instanceFields: true,
+                                        fields: [],
+                                    },
+                                    {
+                                        id: "nbook.canon.panel",
+                                        label: "数值",
+                                        namespace: "panel",
+                                        instanceFields: true,
+                                        fields: [],
+                                    },
+                                ],
+                            } as T,
+                        };
+                    case "findEntries":
+                        return {
+                            ok: true,
+                            value: {
+                                version: 9,
+                                inputDigest: "1234567890abcdef",
+                                items: [{id: "e1", name: "林渊", kind: "人物", appeared: true}],
+                            } as T,
+                        };
+                    case "entry":
+                        return {
+                            ok: true,
+                            value: {
+                                version: 9,
+                                inputDigest: "1234567890abcdef",
+                                view: {
+                                    name: "林渊",
+                                    summary: "主角",
+                                    aliases: [],
+                                    appeared: true,
+                                    namespaces: {
+                                        character: {fields: {性格: {value: "冷静"}}},
+                                        panel: {fields: {mp: {value: 100}}},
+                                    },
+                                },
+                                declarations: {
+                                    character: [{id: "性格", label: "性格", kind: "text"}],
+                                    panel: [{id: "mp", label: "灵力", kind: "number", unit: "点"}],
+                                },
+                                removedFields: {
+                                    panel: [{id: "old_hp", label: "旧气血", kind: "number"}],
+                                },
+                            } as T,
+                        };
+                    case "render": {
+                        const block = params.block;
+                        if (block === "b_long") {
+                            return {
+                                ok: true,
+                                value: {blocks: [{id: "b_long", text: longText, source: longSource}]} as T,
+                            };
+                        }
+                        if (block === "b_err") {
+                            return {
+                                ok: true,
+                                value: {
+                                    blocks: [
+                                        {
+                                            id: "b_err",
+                                            text: "坏标签 <V",
+                                            source: "坏标签 <V",
+                                            error: {message: "未闭合标签", line: 1},
+                                        },
+                                    ],
+                                } as T,
+                            };
+                        }
+                        return {
+                            ok: true,
+                            value: {
+                                blocks: [
+                                    {
+                                        id: "b1",
+                                        text: '当前灵力 <V of="panel.mp" label="灵力">100</V>，身在北境。',
+                                        source: '当前灵力 <V of="panel.mp" />，身在北境。',
+                                    },
+                                ],
+                            } as T,
+                        };
+                    }
+                    case "editEntries":
+                        return {ok: true, value: {revision: "rev-10", version: 10, repeated: false} as T};
+                    case "revision":
+                        return {
+                            ok: true,
+                            value: {
+                                revision: {
+                                    idMap: {},
+                                    impact: {values: [], broken: [], pendingAdded: [], pendingResolved: []},
+                                },
+                            } as T,
+                        };
+                    default:
+                        return {ok: false, failure: {code: "unknown-method", detail: method}};
+                }
+            },
+            async plotCall<T = unknown>(): Promise<WorldCallResult<T>> {
+                return {ok: true, value: {} as T};
+            },
+        };
+
+        // 1. Read single block with pagination (`field: "text[b_long]"`)
+        const longPage1 = await handleMcpRpcMessage(
+            files,
+            {
+                jsonrpc: "2.0",
+                id: 20,
+                method: "tools/call",
+                params: {name: "nb_canon_read", arguments: {entry: "林渊", field: "text[b_long]"}},
+            },
+            mockBridge,
+        );
+        assert.equal((longPage1?.result as {isError?: boolean}).isError, undefined);
+        const longPage1Text = (longPage1?.result as {content: Array<{text: string}>}).content[0].text;
+        assert.match(longPage1Text, /cursor "8000"/);
+
+        const longPage2 = await handleMcpRpcMessage(
+            files,
+            {
+                jsonrpc: "2.0",
+                id: 21,
+                method: "tools/call",
+                params: {name: "nb_canon_read", arguments: {entry: "林渊", field: "text[b_long]", cursor: "8000"}},
+            },
+            mockBridge,
+        );
+        const longPage2Text = (longPage2?.result as {content: Array<{text: string}>}).content[0].text;
+        assert.doesNotMatch(longPage2Text, /续读/);
+        assert.match(longPage2Text, /甲{100}/);
+
+        // 2. Block error indicator
+        const errBlockRes = await handleMcpRpcMessage(
+            files,
+            {
+                jsonrpc: "2.0",
+                id: 22,
+                method: "tools/call",
+                params: {name: "nb_canon_read", arguments: {entry: "林渊", field: "text[b_err]"}},
+            },
+            mockBridge,
+        );
+        const errBlockText = (errBlockRes?.result as {content: Array<{text: string}>}).content[0].text;
+        assert.match(errBlockText, /出错：未闭合标签，第 1 行/);
+
+        // 3. Replace in text[b1] strips rendered `<V ...>100</V>` and sends `read: current.source`
+        canonCalls.length = 0;
+        const replaceRes = await handleMcpRpcMessage(
+            files,
+            {
+                jsonrpc: "2.0",
+                id: 23,
+                method: "tools/call",
+                params: {
+                    name: "nb_canon_write",
+                    arguments: {
+                        title: "更新主文字地点",
+                        version: "9·1234567890ab",
+                        edits: [{op: "replace", entry: "林渊", field: "text[b1]", find: "身在北境", with: "身在南疆"}],
+                    },
+                },
+            },
+            mockBridge,
+        );
+        assert.equal((replaceRes?.result as {isError?: boolean}).isError, undefined);
+        const replaceEdit = canonCalls.find((c) => c.method === "editEntries");
+        assert.ok(replaceEdit);
+        const replaceOp = (
+            replaceEdit.params as {
+                input: {ops: Array<{op: string; at: {entry: string; path: string}; value: string; read: string}>};
+            }
+        ).input.ops[0];
+        assert.equal(replaceOp.op, "set");
+        assert.equal(replaceOp.at.path, "text[b1]");
+        assert.equal(replaceOp.value, '当前灵力 <V of="panel.mp" />，身在南疆。');
+        assert.equal(replaceOp.read, '当前灵力 <V of="panel.mp" />，身在北境。');
+
+        // 4. Reject `set` on oversized block (> 8000 chars)
+        const bigSetRes = await handleMcpRpcMessage(
+            files,
+            {
+                jsonrpc: "2.0",
+                id: 24,
+                method: "tools/call",
+                params: {
+                    name: "nb_canon_write",
+                    arguments: {
+                        title: "整块重写超长块",
+                        version: "9·1234567890ab",
+                        edits: [{op: "set", entry: "林渊", field: "text[b_long]", value: "短文本"}],
+                    },
+                },
+            },
+            mockBridge,
+        );
+        assert.equal((bigSetRes?.result as {isError?: boolean}).isError, true);
+        assert.match((bigSetRes?.result as {content: Array<{text: string}>}).content[0].text, /replace/);
+
+        // 5. `create` attaches default components when omitted, supports `declare`, and rejects non-array `components`
+        canonCalls.length = 0;
+        const defaultCreateRes = await handleMcpRpcMessage(
+            files,
+            {
+                jsonrpc: "2.0",
+                id: 25,
+                method: "tools/call",
+                params: {
+                    name: "nb_canon_write",
+                    arguments: {
+                        title: "默认模块建人物",
+                        edits: [
+                            {
+                                op: "create",
+                                key: "p2",
+                                name: "苏清",
+                                kind: "人物",
+                                declare: {形象: [{label: "发色", kind: "text"}]},
+                                fields: {"人物.性格": "果断"},
+                            },
+                        ],
+                    },
+                },
+            },
+            mockBridge,
+        );
+        assert.equal((defaultCreateRes?.result as {isError?: boolean}).isError, undefined);
+        const createEdit = canonCalls.find((c) => c.method === "editEntries");
+        const createdComps = (
+            createEdit?.params as {
+                input: {ops: Array<{entry: {components: Array<{type: string; declare?: Array<{label: string}>}>}}>};
+            }
+        ).input.ops[0].entry.components;
+        assert.deepEqual(
+            createdComps.map((c) => c.type),
+            ["nbook.canon.person", "nbook.canon.look"],
+        );
+        assert.equal(createdComps[1].declare?.[0]?.label, "发色");
+
+        const badCompRes = await handleMcpRpcMessage(
+            files,
+            {
+                jsonrpc: "2.0",
+                id: 26,
+                method: "tools/call",
+                params: {
+                    name: "nb_canon_write",
+                    arguments: {
+                        title: "非法 components 类型",
+                        edits: [{op: "create", name: "错人物", kind: "人物", components: "人物"}],
+                    },
+                },
+            },
+            mockBridge,
+        );
+        assert.equal((badCompRes?.result as {isError?: boolean}).isError, true);
+
+        // 6. Custom field ops: addField, renameField, removeField, restoreField
+        canonCalls.length = 0;
+        const customFieldsRes = await handleMcpRpcMessage(
+            files,
+            {
+                jsonrpc: "2.0",
+                id: 27,
+                method: "tools/call",
+                params: {
+                    name: "nb_canon_write",
+                    arguments: {
+                        title: "测试自定义字段操作",
+                        version: "9·1234567890ab",
+                        edits: [
+                            {op: "addField", entry: "林渊", component: "数值", label: "真元", kind: "number", unit: "点"},
+                            {op: "renameField", entry: "林渊", field: "数值.灵力", label: "法力"},
+                            {op: "removeField", entry: "林渊", field: "数值.灵力"},
+                            {op: "restoreField", entry: "林渊", field: "数值.旧气血"},
+                        ],
+                    },
+                },
+            },
+            mockBridge,
+        );
+        assert.equal((customFieldsRes?.result as {isError?: boolean}).isError, undefined);
+        const cfOps = (
+            canonCalls.find((c) => c.method === "editEntries")?.params as {
+                input: {ops: Array<Record<string, unknown>>};
+            }
+        ).input.ops;
+        assert.deepEqual(
+            cfOps.map((o) => o.op),
+            ["fieldAdd", "fieldRename", "fieldRemove", "fieldRestore"],
+        );
+        assert.equal((cfOps[0].field as {label: string}).label, "真元");
+        assert.equal(cfOps[1].label, "法力");
+        assert.equal((cfOps[3].at as {path: string}).path, "panel.old_hp");
+
+        // 7. When canonAvailable is false (even if plotAvailable is true), expose 0 world tools & force re-probe
+        let forcedProbeCount = 0;
+        const brokenCanonBridge: WorldBridgeClient = {
+            canonAvailable: false,
+            plotAvailable: true,
+            async ensureProbed(force?: boolean) {
+                if (force) forcedProbeCount += 1;
+            },
+            canonCall: mockBridge.canonCall,
+            plotCall: mockBridge.plotCall,
+        };
+        const gatedList = await handleMcpRpcMessage(
+            files,
+            {jsonrpc: "2.0", id: 28, method: "tools/list"},
+            brokenCanonBridge,
+        );
+        assert.equal((gatedList?.result as {tools: unknown[]}).tools.length, NB_MCP_TOOLS.length);
+        assert.equal(forcedProbeCount, 1);
     });
 });

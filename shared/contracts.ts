@@ -9,7 +9,7 @@ import {pluginText} from "@notnotype/nb-plugin-sdk/text";
 
 export const plugin = definePlugin({
     id: "qwased123.agy-writer",
-    version: "0.4.2",
+    version: "0.4.3",
     locations: ["project", "server", "browser"],
 });
 

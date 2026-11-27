@@ -1,7 +1,7 @@
 {
     "publisher": "qwased123",
     "name": "agy-writer",
-    "version": "0.4.2",
+    "version": "0.4.3",
     "license": "AGPL-3.0-only",
     "author": "qwased123",
     "private": true,
@@ -15,7 +15,7 @@
         "typecheck": "vue-tsc --noEmit"
     },
     "devDependencies": {
-        "@notnotype/nb-plugin-sdk": "^0.17.0",
+        "@notnotype/nb-plugin-sdk": "^0.18.0",
         "@types/node": "^26.6.6",
         "typebox": "^1.3.6",
         "typescript": "^6.0.3",
