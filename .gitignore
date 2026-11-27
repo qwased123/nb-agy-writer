@@ -1,0 +1,10 @@
+node_modules/
+dist/
+HANDOFF.md
+.env
+.env.*
+*.log
+*.tgz
+*.zip
+.DS_Store
+Thumbs.db

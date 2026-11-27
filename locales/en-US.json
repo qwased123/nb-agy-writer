@@ -1,0 +1,131 @@
+{
+    "manifest": {
+        "displayName": "AGY Writer",
+        "description": "Connect local agy CLI via ACP stdio protocol as a dedicated workbench writing assistant"
+    },
+    "settingsSections": {
+        "main": {
+            "title": "AGY Writer",
+            "groups": {
+                "agent": {
+                    "title": "Model & Connection"
+                },
+                "writing": {
+                    "title": "Writing Defaults"
+                }
+            }
+        }
+    },
+    "settings": {
+        "defaultModel": {
+            "title": "Default Model ID",
+            "description": "Leave empty for agy default, or set e.g. gemini-4-hydrogen-high"
+        },
+        "defaultMode": {
+            "title": "Default Mode",
+            "description": "Initial ACP execution mode for new sessions (default / accept-edits / auto / plan)"
+        },
+        "systemPrompt": {
+            "title": "Appended System Prompt",
+            "description": "Appended via ACP _meta.antigravity.systemPrompt.append on session creation"
+        },
+        "agyBinary": {
+            "title": "agy Executable",
+            "description": "Command name or path to agy binary, default agy"
+        }
+    },
+    "views": {
+        "panel": {
+            "title": "AGY Writer",
+            "actions": {
+                "new-session": {
+                    "title": "New Chat"
+                }
+            }
+        }
+    },
+    "statusItems": {
+        "status": {
+            "title": "AGY Writer Status"
+        }
+    },
+    "commands": {
+        "open": {
+            "title": "AGY Writer: Open Panel"
+        },
+        "new-session": {
+            "title": "AGY Writer: New Session"
+        }
+    },
+    "writer": {
+        "title": "AGY Writer",
+        "you": "You",
+        "assistant": "AGY Assistant",
+        "statusIdle": "Ready",
+        "statusRunning": "Generating",
+        "statusWaiting": "Needs Approval",
+        "statusError": "Error",
+        "statusOffline": "Offline",
+        "statusConnecting": "Connecting",
+        "newSession": "New Chat",
+        "sessions": "Sessions",
+        "searchSessions": "Search sessions...",
+        "showArchived": "Show archived",
+        "rename": "Rename",
+        "archive": "Archive",
+        "unarchive": "Restore",
+        "renameTitle": "Rename Session",
+        "renamePlaceholder": "Enter new title",
+        "groupToday": "Today",
+        "groupYesterday": "Yesterday",
+        "groupEarlier": "Earlier",
+        "noSessions": "No matching sessions in this book",
+        "recentSessions": "Recent chats",
+        "viewAllSessions": "View all",
+        "tryThese": "Try these",
+        "refresh": "Refresh",
+        "moreActions": "More actions",
+        "contextInspector": "Context Details",
+        "compactContext": "Compact Context",
+        "attach": "Attach File",
+        "addMenu": "Add content",
+        "addImage": "Add image",
+        "mentionFile": "Reference file (@)",
+        "runCommand": "Run command (/)",
+        "stickers": "Stickers",
+        "expandInput": "Expand input",
+        "collapseInput": "Collapse input",
+        "queue": "Queue message",
+        "queuedLabel": "Queued",
+        "popQueued": "Edit queued message",
+        "removeQueued": "Remove from queue",
+        "send": "Send",
+        "stop": "Stop",
+        "allow": "Allow",
+        "deny": "Deny",
+        "modelPlaceholder": "Model",
+        "modePlaceholder": "Mode",
+        "thoughtPlaceholder": "Reasoning",
+        "inputPlaceholder": "Ask to draft, continue, or review chapters (Enter to send, Shift+Enter newline)",
+        "emptyTitle": "AGY Writing Workspace",
+        "emptyHint": "Bound to the current book root so agy can read your outline, lore, and chapters.",
+        "thinkingLabel": "Thinking",
+        "processLabel": "Process",
+        "copy": "Copy",
+        "rawSource": "Raw text",
+        "renderedView": "Rich view",
+        "editResend": "Edit & resend",
+        "regenerate": "Regenerate",
+        "jumpToLatest": "Jump to latest",
+        "changedFiles": "Changed files",
+        "viewDiff": "Inspect diff",
+        "filePreview": "File Preview",
+        "applyChapter": "Apply to Chapter",
+        "applyChapterTitle": "Write Reply to Chapter",
+        "applyCreate": "New Chapter",
+        "applyAppend": "Append to Chapter",
+        "applyOverwrite": "Overwrite Chapter",
+        "permissionTitle": "Approval Required",
+        "reconnect": "Reconnect"
+    }
+}

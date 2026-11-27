@@ -1,0 +1,131 @@
+{
+    "manifest": {
+        "displayName": "AGY 写作助手",
+        "description": "通过本机 agy ACP 协议接入 Gemini 4 等模型，作为独立工作台写作助手使用"
+    },
+    "settingsSections": {
+        "main": {
+            "title": "AGY 写作助手",
+            "groups": {
+                "agent": {
+                    "title": "模型与连接"
+                },
+                "writing": {
+                    "title": "写作预设"
+                }
+            }
+        }
+    },
+    "settings": {
+        "defaultModel": {
+            "title": "默认模型 ID",
+            "description": "留空使用 agy 默认模型（如 gemini-4-neon-high），也可填写如 gemini-4-hydrogen-high"
+        },
+        "defaultMode": {
+            "title": "默认执行模式",
+            "description": "新建会话时默认采用的 agy 权限模式（default / accept-edits / auto / plan）"
+        },
+        "systemPrompt": {
+            "title": "附加写作系统提示词",
+            "description": "通过 ACP append 追加给 agy，不覆盖 agy 本身的基础能力说明"
+        },
+        "agyBinary": {
+            "title": "agy 可执行路径",
+            "description": "本机 agy 命令名或绝对路径，默认 agy"
+        }
+    },
+    "views": {
+        "panel": {
+            "title": "AGY 助手",
+            "actions": {
+                "new-session": {
+                    "title": "新建对话"
+                }
+            }
+        }
+    },
+    "statusItems": {
+        "status": {
+            "title": "AGY 助手状态"
+        }
+    },
+    "commands": {
+        "open": {
+            "title": "AGY 助手：打开面板"
+        },
+        "new-session": {
+            "title": "AGY 助手：新建会话"
+        }
+    },
+    "writer": {
+        "title": "AGY 写作助手",
+        "you": "你",
+        "assistant": "AGY 助手",
+        "statusIdle": "就绪",
+        "statusRunning": "生成中",
+        "statusWaiting": "等你处理",
+        "statusError": "异常",
+        "statusOffline": "未连接",
+        "statusConnecting": "连接中",
+        "newSession": "新建对话",
+        "sessions": "历史会话",
+        "searchSessions": "搜索历史会话…",
+        "showArchived": "显示已归档",
+        "rename": "改名",
+        "archive": "归档",
+        "unarchive": "恢复",
+        "renameTitle": "重命名会话",
+        "renamePlaceholder": "输入新会话标题",
+        "groupToday": "今天",
+        "groupYesterday": "昨天",
+        "groupEarlier": "更早",
+        "noSessions": "当前作品暂无匹配会话",
+        "recentSessions": "最近对话",
+        "viewAllSessions": "查看全部",
+        "tryThese": "试试这些",
+        "refresh": "刷新",
+        "moreActions": "更多操作",
+        "contextInspector": "上下文详情",
+        "compactContext": "压缩上下文",
+        "attach": "附加章节",
+        "addMenu": "添加内容",
+        "addImage": "添加图片",
+        "mentionFile": "引用章节 (@)",
+        "runCommand": "运行命令 (/)",
+        "stickers": "表情包",
+        "expandInput": "展开输入框",
+        "collapseInput": "收起输入框",
+        "queue": "加入排队",
+        "queuedLabel": "排队待发",
+        "popQueued": "取出来改",
+        "removeQueued": "取消排队",
+        "send": "发送",
+        "stop": "停止",
+        "allow": "允许",
+        "deny": "拒绝",
+        "modelPlaceholder": "选择模型",
+        "modePlaceholder": "执行模式",
+        "thoughtPlaceholder": "思考深度",
+        "inputPlaceholder": "输入写作要求、续写指令或提问（Enter 发送，Shift+Enter 换行）",
+        "emptyTitle": "AGY 创作工作区",
+        "emptyHint": "工作目录已自动绑定当前作品，可直接读大纲、人物设定与章节正文。",
+        "thinkingLabel": "思考",
+        "processLabel": "过程",
+        "copy": "复制",
+        "rawSource": "查看原文",
+        "renderedView": "富文本视图",
+        "editResend": "编辑重发",
+        "regenerate": "重新生成",
+        "jumpToLatest": "回到最新",
+        "changedFiles": "本轮改动",
+        "viewDiff": "查看修改对比",
+        "filePreview": "文件预览",
+        "applyChapter": "写入章节",
+        "applyChapterTitle": "将回复写入章节",
+        "applyCreate": "新建章节",
+        "applyAppend": "追加到章节",
+        "applyOverwrite": "覆盖章节",
+        "permissionTitle": "需要操作确认",
+        "reconnect": "重新连接"
+    }
+}
