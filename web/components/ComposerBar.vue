@@ -60,6 +60,7 @@ const fileInputRef = ref<HTMLInputElement | null>(null);
 
 const expanded = ref(false);
 const dragging = ref(false);
+let dragDepth = 0;
 const caretPos = ref(0);
 const dismissedKey = ref<string | null>(null);
 const activeMenuId = ref<string | null>(null);
@@ -461,9 +462,16 @@ function handleNativeStickerPick(item: NativePickerStickerItem, keepOpen?: boole
     }
 }
 
+const IMAGE_FILE_EXT_RE = /\.(?:png|jpe?g|webp|gif)$/i;
+
+function isImageFile(file: File): boolean {
+    if (file.type && file.type.toLowerCase().startsWith("image/")) return true;
+    return IMAGE_FILE_EXT_RE.test(file.name);
+}
+
 async function processImageFiles(fileList: ReadonlyArray<File>): Promise<void> {
     for (const file of fileList) {
-        if (!file.type.startsWith("image/")) continue;
+        if (!isImageFile(file)) continue;
         try {
             const prepared = await prepareImageForUpload(file);
             await props.store.stagePreparedImage(prepared);
@@ -487,9 +495,11 @@ function handlePaste(event: ClipboardEvent): void {
 
     const imageFiles: File[] = [];
     for (const item of [...dt.items]) {
-        if (item.kind === "file" && item.type.startsWith("image/")) {
+        if (item.kind === "file") {
             const file = item.getAsFile();
-            if (file) imageFiles.push(file);
+            if (file && (item.type.toLowerCase().startsWith("image/") || isImageFile(file))) {
+                imageFiles.push(file);
+            }
         }
     }
     if (imageFiles.length > 0) {
@@ -517,11 +527,25 @@ function handlePaste(event: ClipboardEvent): void {
     }
 }
 
+function handleDragEnter(event: DragEvent): void {
+    if (event.dataTransfer?.types && !event.dataTransfer.types.includes("Files")) return;
+    dragDepth += 1;
+    dragging.value = true;
+}
+
+function handleDragLeave(): void {
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) {
+        dragging.value = false;
+    }
+}
+
 function handleDrop(event: DragEvent): void {
+    dragDepth = 0;
     dragging.value = false;
     const files = event.dataTransfer?.files;
     if (!files || files.length === 0) return;
-    const imgs = [...files].filter((f) => f.type.startsWith("image/"));
+    const imgs = [...files].filter(isImageFile);
     if (imgs.length > 0) {
         event.preventDefault();
         void processImageFiles(imgs);
@@ -569,7 +593,7 @@ async function submitMessage(): Promise<void> {
 
     historyIndex.value = -1;
     await props.store.sendPrompt(undefined, undefined, {queueIfBusy: isRunningOrWaiting.value});
-    if (props.store.problem.value && prevSnippets.length > 0 && props.store.draftText.value === combinedText) {
+    if (props.store.problem.value && prevSnippets.length > 0 && props.store.draftText.value === combinedText.trim()) {
         props.store.draftText.value = draft;
         pastedSnippets.value = prevSnippets;
         return;
@@ -578,7 +602,8 @@ async function submitMessage(): Promise<void> {
 }
 
 function handleKeydown(event: KeyboardEvent): void {
-    if (event.isComposing) return;
+    // Also guard legacy keyCode 229 used by some Windows IMEs on Enter commit
+    if (event.isComposing || event.keyCode === 229) return;
 
     // 1. SuggestionMenu keyboard navigation (/ and @)
     if (showSuggestionMenu.value) {
@@ -660,12 +685,16 @@ function handleKeydown(event: KeyboardEvent): void {
         }
     }
     if (event.key === "ArrowDown" && historyIndex.value >= 0) {
-        event.preventDefault();
-        const nextIdx = historyIndex.value - 1;
-        historyIndex.value = nextIdx;
-        props.store.draftText.value = nextIdx >= 0 ? history[nextIdx] : historySavedDraft.value;
-        focusTextarea();
-        return;
+        const ta = getTextarea();
+        const atEnd = !ta || (ta.selectionStart === ta.value.length && ta.selectionEnd === ta.value.length);
+        if (atEnd) {
+            event.preventDefault();
+            const nextIdx = historyIndex.value - 1;
+            historyIndex.value = nextIdx;
+            props.store.draftText.value = nextIdx >= 0 ? history[nextIdx] : historySavedDraft.value;
+            focusTextarea();
+            return;
+        }
     }
 
     // 5. Submit shortcuts
@@ -785,8 +814,9 @@ defineExpose({
                 'agy-comp__box--expanded': expanded,
                 'agy-comp__box--dragging': dragging,
             }"
+            @dragenter.prevent="handleDragEnter"
             @dragover.prevent="dragging = true"
-            @dragleave="dragging = false"
+            @dragleave="handleDragLeave"
             @drop="handleDrop"
         >
             <!-- Attachment strips: staged images + workspace files + collapsed long pastes -->

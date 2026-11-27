@@ -62,7 +62,7 @@ async function listBookTextFiles(files: WorkspaceFiles, signal?: AbortSignal): P
 
         for (const entry of listed.value.entries) {
             if (results.length >= MAX_LISTED_FILES) break;
-            if (SKIP_DIRS.has(entry.name)) continue;
+            if (SKIP_DIRS.has(entry.name.toLowerCase())) continue;
             if (entry.name.startsWith(".") && entry.kind === "directory") continue;
 
             const relPath = current.prefix ? `${current.prefix}/${entry.name}` : entry.name;
@@ -263,6 +263,7 @@ export const agyBackendPlugin = plugin.definition([
                     });
                 },
                 getMcpServers: () => (mcpBridge ? [mcpBridge.acpConfig] : []),
+                isWorldToolsEnabled: () => Boolean(worldBridge?.canonAvailable),
                 emitEvent: (event) => {
                     changed.emit(event);
                 },

@@ -34,6 +34,7 @@ function makeSnapshot(partial?: Partial<WriterSnapshot>): WriterSnapshot {
 
 function createFakeRemote(initial: WriterSnapshot) {
     let listener: ((ev: WriterStreamEvent) => void) | null = null;
+    let subscribeCalls = 0;
     let current = initial;
     let nextCall = "ok" as "ok" | "fail";
 
@@ -112,6 +113,8 @@ function createFakeRemote(initial: WriterSnapshot) {
             value: {path, content: "# 预览内容", truncated: false, totalChars: 6},
         }),
         subscribe: async (cb) => {
+            subscribeCalls += 1;
+            await new Promise((r) => setTimeout(r, 10));
             listener = cb;
             return {
                 ok: true,
@@ -127,6 +130,7 @@ function createFakeRemote(initial: WriterSnapshot) {
     return {
         remote,
         emit: (ev: WriterStreamEvent) => listener?.(ev),
+        getSubscribeCalls: () => subscribeCalls,
         setFailNextPrompt: (v: boolean) => {
             nextCall = v ? "fail" : "ok";
         },
@@ -138,7 +142,9 @@ describe("createAgyWriterStore", () => {
         const fake = createFakeRemote(makeSnapshot());
         const store = createAgyWriterStore(fake.remote);
 
-        await store.ensureStarted();
+        // Deduplicate concurrent subscribe calls across ensureStarted + reconnect/newSession
+        await Promise.all([store.ensureStarted(), store.newSession()]);
+        assert.equal(fake.getSubscribeCalls(), 1);
         assert.equal(store.synced.value, true);
         assert.equal(store.meta.value.connected, true);
         assert.equal(store.meta.value.activeSessionId, "s-1");

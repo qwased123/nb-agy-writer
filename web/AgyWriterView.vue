@@ -70,14 +70,25 @@ const isFollowing = ref(true);
 const scrolledPastTop = ref(false);
 
 let resizeObserver: ResizeObserver | null = null;
+let smoothScrollGuardUntil = 0;
 const FOLLOW_THRESHOLD_PX = 24;
 
 function updateScrollFlags(): void {
     const el = scrollerRef.value;
     if (!el) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    isFollowing.value = distanceFromBottom <= FOLLOW_THRESHOLD_PX;
+    const atBottom = distanceFromBottom <= FOLLOW_THRESHOLD_PX;
+    if (atBottom) {
+        smoothScrollGuardUntil = 0;
+        isFollowing.value = true;
+    } else if (Date.now() >= smoothScrollGuardUntil) {
+        isFollowing.value = false;
+    }
     scrolledPastTop.value = el.scrollTop > 8;
+}
+
+function handleUserScrollIntent(): void {
+    smoothScrollGuardUntil = 0;
 }
 
 function jumpToBottom(smooth = false): void {
@@ -85,8 +96,10 @@ function jumpToBottom(smooth = false): void {
     if (!el) return;
     isFollowing.value = true;
     if (smooth) {
+        smoothScrollGuardUntil = Date.now() + 600;
         el.scrollTo({top: el.scrollHeight, behavior: "smooth"});
     } else {
+        smoothScrollGuardUntil = 0;
         el.scrollTop = el.scrollHeight;
     }
     scrolledPastTop.value = el.scrollTop > 8;
@@ -406,6 +419,8 @@ async function handleSubmitApplyChapter(payload: {
                 class="agy-writer__scroller"
                 :class="{'agy-writer__scroller--faded': scrolledPastTop}"
                 @scroll="updateScrollFlags"
+                @wheel.passive="handleUserScrollIntent"
+                @touchstart.passive="handleUserScrollIntent"
             >
                 <div ref="streamContentRef" class="agy-writer__messages">
                     <div v-if="props.store.messages.value.length === 0" class="agy-writer__welcome">
@@ -496,7 +511,10 @@ async function handleSubmitApplyChapter(payload: {
         <PermissionWizard
             v-if="props.store.snapshot.value.pendingPermission"
             :permission="props.store.snapshot.value.pendingPermission"
-            @reply="(optId) => props.store.replyPermission(props.store.snapshot.value.pendingPermission!.requestId, optId)"
+            @reply="(optId) => {
+                const reqId = props.store.snapshot.value.pendingPermission?.requestId;
+                if (reqId) void props.store.replyPermission(reqId, optId);
+            }"
             @cancel="props.store.cancelTurn()"
         />
 

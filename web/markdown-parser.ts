@@ -96,9 +96,15 @@ export function normalizeProjectHref(rawHref: string): string | null {
     } else if (SCHEME_PREFIX_RE.test(candidate)) {
         return null;
     }
-    // Strip anchor/query fragments for file path safety check
+    // Strip anchor/query fragments and decode percent-encoded UTF-8 segments
     const noHash = candidate.split("#")[0]?.split("?")[0] ?? "";
-    const cleaned = noHash.replace(/\\/g, "/").replace(/^\/+/, "").replace(/^\.\//, "");
+    let decoded = noHash;
+    try {
+        decoded = decodeURIComponent(noHash);
+    } catch {
+        decoded = noHash;
+    }
+    const cleaned = decoded.replace(/\\/g, "/").replace(/^\/+/, "").replace(/^\.\//, "");
     if (!cleaned || cleaned.includes("\0")) return null;
     const segments = cleaned.split("/");
     if (segments.some((s) => s === "" || s === "." || s === "..")) return null;
@@ -385,6 +391,13 @@ export function parseInlines(input: string, depth = 0): InlineNode[] {
                         j += 1;
                         continue;
                     }
+                    if (input[j] === "`") {
+                        let ticks = 1;
+                        while (j + ticks < len && input[j + ticks] === "`") ticks += 1;
+                        const closeCode = findClosingInlineCode(input, j + ticks, ticks);
+                        j = closeCode !== -1 ? closeCode + ticks - 1 : j + ticks - 1;
+                        continue;
+                    }
                     if (input[j] === ch && input[j + 1] !== ch && !/\s/.test(input[j - 1])) {
                         if (ch === "_" && j + 1 < len && /[a-zA-Z0-9_]/.test(input[j + 1])) continue;
                         closeIdx = j;
@@ -427,7 +440,7 @@ export function parseInlines(input: string, depth = 0): InlineNode[] {
 }
 
 const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})([^\n]*)$/;
-const HEADING_RE = /^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*#*$/;
+const HEADING_RE = /^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$/;
 const HR_RE = /^ {0,3}(?:(\*[ \t]*){3,}|(-[ \t]*){3,}|(_[ \t]*){3,})$/;
 const BLOCKQUOTE_RE = /^ {0,3}> ?(.*)$/;
 const UL_ITEM_RE = /^( *)[-*+][ \t]+(.*)$/;

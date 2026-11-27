@@ -120,9 +120,9 @@ const charCount = computed(() => editableContent.value.replace(/\s+/g, "").lengt
 
 const resolvedTargetPath = computed(() => {
     if (mode.value === "create") {
-        let name = newFileName.value.trim().replace(/^\/+|\/+$/g, "");
+        let name = newFileName.value.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
         if (!name) return "";
-        if (!asContentFolder.value && !/\.[a-z0-9]+$/i.test(name)) {
+        if (!asContentFolder.value && !/\.(?:md|markdown|txt|json|ya?ml)$/i.test(name)) {
             name = `${name}.md`;
         }
         return parentDir.value ? `${parentDir.value}/${name}` : name;

@@ -46,7 +46,10 @@ function createFakeWorkspaceFiles() {
                     ],
                 });
             }
-            return okRes({folder: "content" as const, contentRoot: "", entries: []});
+            if (addr === "project://卷一") {
+                return okRes({folder: "content" as const, contentRoot: "", entries: []});
+            }
+            return failRes("not-found", "missing directory");
         },
         write: async (addr: string, content: Uint8Array | string) => {
             calls.push(`write:${addr}`);
@@ -169,6 +172,48 @@ describe("nb-mcp-server & applyContentToChapter", () => {
             params: {name: "nb_create_chapter", arguments: {path: ".git/config", content: "x"}},
         });
         assert.equal((dotGitRes?.result as {isError?: boolean}).isError, true);
+
+        // Reject Windows-illegal filename chars, reserved device names, and uppercase .NBOOK
+        const winColonRes = await handleMcpRpcMessage(files, {
+            jsonrpc: "2.0",
+            id: 411,
+            method: "tools/call",
+            params: {name: "nb_create_chapter", arguments: {path: "第3章: 暗潮.md", content: "x"}},
+        });
+        assert.equal((winColonRes?.result as {isError?: boolean}).isError, true);
+
+        const winReservedRes = await handleMcpRpcMessage(files, {
+            jsonrpc: "2.0",
+            id: 412,
+            method: "tools/call",
+            params: {name: "nb_create_chapter", arguments: {path: "CON.md", content: "x"}},
+        });
+        assert.equal((winReservedRes?.result as {isError?: boolean}).isError, true);
+
+        const upperNbookRes = await handleMcpRpcMessage(files, {
+            jsonrpc: "2.0",
+            id: 413,
+            method: "tools/call",
+            params: {name: "nb_create_chapter", arguments: {path: ".NBOOK/storage.sqlite", content: "x"}},
+        });
+        assert.equal((upperNbookRes?.result as {isError?: boolean}).isError, true);
+
+        // Missing path in nb_list_tree & nb_word_count must report an error instead of empty success
+        const missingTreeRes = await handleMcpRpcMessage(files, {
+            jsonrpc: "2.0",
+            id: 414,
+            method: "tools/call",
+            params: {name: "nb_list_tree", arguments: {path: "不存在的目录"}},
+        });
+        assert.equal((missingTreeRes?.result as {isError?: boolean}).isError, true);
+
+        const missingWcRes = await handleMcpRpcMessage(files, {
+            jsonrpc: "2.0",
+            id: 415,
+            method: "tools/call",
+            params: {name: "nb_word_count", arguments: {path: "不存在的章.md"}},
+        });
+        assert.equal((missingWcRes?.result as {isError?: boolean}).isError, true);
 
         // Word count & tree truncation metadata
         const treeRes = await handleMcpRpcMessage(files, {
@@ -386,7 +431,7 @@ describe("nb-mcp-server & applyContentToChapter", () => {
                                 name: "青铜剑上的裂纹",
                                 kind: "伏笔",
                                 components: ["伏笔"],
-                                fields: {"伏笔.种类": "mystery", "伏笔.重要程度": "main"},
+                                fields: {"nbook.plot.foreshadow.种类": "mystery", "伏笔.重要程度": "main"},
                                 text: "第一章剑身暗现裂纹。",
                             },
                         ],

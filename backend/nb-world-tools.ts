@@ -502,40 +502,64 @@ function kindText(field: FieldDecl): string {
     return parts.join("；");
 }
 
+function splitGroupAndField(raw: string): [string, string] {
+    const trimmed = raw.trim();
+    const dot = trimmed.lastIndexOf(".");
+    if (dot <= 0 || dot >= trimmed.length - 1) return ["", ""];
+    return [trimmed.slice(0, dot), trimmed.slice(dot + 1)];
+}
+
 function fieldsText(
     view: EntryView,
     declarations: Record<string, ReadonlyArray<FieldDecl>>,
     components: ReadonlyArray<ComponentDecl>,
     onlyField?: string,
 ): string {
+    let onlyBaseField = onlyField;
+    let onlyElementId: string | undefined;
+    if (onlyField !== undefined) {
+        const elemMatch = /^([^[\]]+)\[([^\]]+)\](?:\.[^.[\]]+)?$/u.exec(onlyField);
+        if (elemMatch) {
+            onlyBaseField = elemMatch[1];
+            onlyElementId = elemMatch[2];
+        }
+    }
+
     const lines: string[] = [];
     for (const [namespace, data] of Object.entries(view.namespaces)) {
         const type = components.find((candidate) => candidate.namespace === namespace);
         const fields = declarations[namespace] ?? [];
-        lines.push(`【${type?.label ?? namespace}】（设定组 ${namespace}${data.readOnly ? "，只读" : ""}）`);
+        const sectionLines: string[] = [];
         for (const decl of fields) {
             const path = `${namespace}.${decl.id}`;
-            if (onlyField !== undefined && onlyField !== path) continue;
+            if (onlyBaseField !== undefined && onlyBaseField !== path) continue;
             const state = data.fields[decl.id];
             const name = decl.label === decl.id ? decl.id : `${decl.label}（${decl.id}）`;
             if (decl.kind === "list") {
-                const items = Array.isArray(state?.value) ? (state.value as Array<Record<string, unknown>>) : [];
-                lines.push(`- ${name}｜${kindText(decl)}｜${String(items.length)} 项`);
-                const limit = onlyField === undefined ? LIST_ROWS : Number.POSITIVE_INFINITY;
+                const rawItems = Array.isArray(state?.value) ? (state.value as Array<Record<string, unknown>>) : [];
+                const items =
+                    onlyElementId !== undefined
+                        ? rawItems.filter((it) => String(it.id) === onlyElementId)
+                        : rawItems;
+                sectionLines.push(`- ${name}｜${kindText(decl)}｜${String(items.length)} 项`);
+                const limit = onlyBaseField === undefined ? LIST_ROWS : Number.POSITIVE_INFINITY;
                 for (const item of items.slice(0, limit)) {
                     const subs = (decl.item ?? []).map((sub) => `${sub.label}=${valueText(item[sub.id])}`).join("，");
-                    lines.push(
+                    sectionLines.push(
                         `  - [${String(item.id)}] ${typeof item.label === "string" ? item.label : ""}${subs === "" ? "" : `｜${subs}`}`,
                     );
                 }
                 if (items.length > limit) {
-                    lines.push(`  - 还有 ${String(items.length - limit)} 项（用 field: "${path}" 读全）`);
+                    sectionLines.push(`  - 还有 ${String(items.length - limit)} 项（用 field: "${path}" 读全）`);
                 }
                 continue;
             }
             const incomplete = state?.incomplete ? "（不完整）" : "";
-            lines.push(`- ${name} = ${valueText(state?.value)}${incomplete}｜${kindText(decl)}`);
+            sectionLines.push(`- ${name} = ${valueText(state?.value)}${incomplete}｜${kindText(decl)}`);
         }
+        if (onlyBaseField !== undefined && sectionLines.length === 0) continue;
+        lines.push(`【${type?.label ?? namespace}】（设定组 ${namespace}${data.readOnly ? "，只读" : ""}）`);
+        lines.push(...sectionLines);
     }
     if (view.upcoming && view.upcoming.length > 0) {
         lines.push(`以后才启用的设定组：${view.upcoming.map((item) => item.namespace).join("、")}`);
@@ -611,7 +635,7 @@ function resolveField(
     if (given === "别名" || given === "entry.aliases") return {path: "entry.aliases"};
     if (/^text\[[^\]]+\]$/u.test(given)) return {path: given};
 
-    const match = /^([^.[\]]+)\.([^.[\]]+)(?:\[([^\]]+)\](?:\.([^.[\]]+))?)?$/u.exec(given.trim());
+    const match = /^([^[\]]+?)\.([^.[\]]+)(?:\[([^\]]+)\](?:\.([^.[\]]+))?)?$/u.exec(given.trim());
     if (match === null) {
         return {problem: `field 写“设定组.字段”或“设定组.字段[元素].子字段”，不是“${given}”。`};
     }
@@ -621,10 +645,13 @@ function resolveField(
         Object.keys(declarations)
             .map((key) => `${components.find((t) => t.namespace === key)?.label ?? key}（${key}）`)
             .join("、") || "无";
+    const byIdMatch = present.find((t) => t.id === group);
     const named =
         declarations[group] !== undefined
             ? group
-            : uniqueNamed(present, group, (t) => t.namespace, (t) => t.label);
+            : byIdMatch !== undefined
+              ? byIdMatch.namespace
+              : uniqueNamed(present, group, (t) => t.namespace, (t) => t.label);
     if (typeof named !== "string" && "problem" in named) {
         return {
             problem:
@@ -1063,7 +1090,7 @@ async function translateEdit(
 
         const rawFields = (edit.fields ?? {}) as Record<string, unknown>;
         for (const [path, value] of Object.entries(rawFields)) {
-            const [group = "", fieldName = ""] = path.split(".");
+            const [group, fieldName] = splitGroupAndField(path);
             const type = componentNamed(ctx.components, group);
             if ("problem" in type) return atErr(`初值的字段“${path}”：${type.problem}`);
             const allFields = [...(type.fields ?? []), ...(declaring.get(type.id) ?? [])];
@@ -1208,7 +1235,7 @@ async function translateEdit(
             if (id.startsWith("tmp:")) return atErr("这一批新建的条目没有去掉过的字段。");
             const existing = await readEntry(ctx, id);
             if ("problem" in existing) return atErr(existing.problem);
-            const [group = "", name = ""] = edit.field.split(".");
+            const [group, name] = splitGroupAndField(edit.field);
             const type = componentNamed(ctx.components, group);
             if ("problem" in type) return atErr(type.problem);
             const removed = existing.removedFields[type.namespace] ?? [];

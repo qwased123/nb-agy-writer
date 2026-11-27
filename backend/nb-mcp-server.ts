@@ -7,6 +7,7 @@ import {join} from "node:path";
 
 import type {WorkspaceFiles} from "@notnotype/nb-plugin-sdk/files";
 
+import {plugin} from "../shared/contracts";
 import type {ApplyChapterResult, WorkspaceDirEntry} from "../shared/contracts";
 import type {AcpMcpServerConfig} from "./acp-client";
 import {
@@ -25,13 +26,43 @@ const MAX_TREE_ENTRIES = 500;
 const MAX_WORD_COUNT_FILES = 2000;
 const MAX_PROJECT_DIRS = 300;
 
+const WIN_DRIVE_PREFIX_RE = /^[A-Za-z]:/;
+const WIN_ILLEGAL_SEGMENT_CHARS_RE = /[<>:"|?*\x00-\x1f]/;
+const WIN_RESERVED_DEVICE_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+
 export function sanitizeProjectRelativePath(rawPath: string): string | null {
     let cleaned = rawPath.trim().replace(/^project:\/\//i, "").replace(/\\/g, "/");
+    if (!cleaned || WIN_DRIVE_PREFIX_RE.test(cleaned)) return null;
     cleaned = cleaned.replace(/^\/+/, "").replace(/^\.\//, "");
-    if (!cleaned || cleaned.includes("\0")) return null;
+    if (!cleaned || WIN_DRIVE_PREFIX_RE.test(cleaned) || /[\x00-\x1f]/.test(cleaned)) return null;
     const segments = cleaned.split("/");
-    if (segments.some((s) => s === "" || s === "." || s === ".." || RESERVED_PATH_SEGMENTS.has(s))) return null;
+    if (
+        segments.some(
+            (s) => s === "" || s === "." || s === ".." || RESERVED_PATH_SEGMENTS.has(s.toLowerCase()),
+        )
+    ) {
+        return null;
+    }
     return segments.join("/");
+}
+
+/**
+ * Validates that every path segment is safe to create on Windows as well as POSIX filesystems.
+ * Returns a human-readable reason when invalid, or null when portable.
+ */
+export function validatePortableRelativePath(relPath: string): string | null {
+    for (const seg of relPath.split("/")) {
+        if (WIN_ILLEGAL_SEGMENT_CHARS_RE.test(seg)) {
+            return `路径段“${seg}”包含 Windows 非法字符 (< > : " | ? *)，请改用全角符号（如“：”“？”）或其它字符`;
+        }
+        if (/[ .]$/.test(seg)) {
+            return `路径段“${seg}”不能以空格或句点结尾（Windows 文件系统不支持）`;
+        }
+        if (WIN_RESERVED_DEVICE_RE.test(seg)) {
+            return `路径段“${seg}”是 Windows 系统保留名称，请更换名称`;
+        }
+    }
+    return null;
 }
 
 export function sanitizeOptionalProjectDir(rawPath?: string): string | null {
@@ -73,7 +104,7 @@ export async function listProjectDirectories(
         for (const entry of listed.value.entries) {
             if (results.length >= MAX_PROJECT_DIRS) break;
             if (entry.kind !== "directory") continue;
-            if (SKIP_DIRS.has(entry.name) || entry.name.startsWith(".")) continue;
+            if (SKIP_DIRS.has(entry.name.toLowerCase()) || entry.name.startsWith(".")) continue;
 
             const relPath = current.prefix ? `${current.prefix}/${entry.name}` : entry.name;
             const displayName = entry.title?.trim() || entry.name;
@@ -113,6 +144,10 @@ export async function applyContentToChapter(
     const addr = toProjectAddress(normalized);
 
     if (input.mode === "create") {
+        const portableErr = validatePortableRelativePath(normalized);
+        if (portableErr) {
+            throw new Error(`INVALID_PATH:${portableErr}`);
+        }
         const displayPatch: {title?: string; icon?: string} = {};
         if (input.title?.trim()) displayPatch.title = input.title.trim();
         if (input.icon?.trim()) displayPatch.icon = input.icon.trim();
@@ -392,19 +427,34 @@ export async function executeNeuroBookTool(
                 }
                 const rows: TreeRow[] = [];
                 let truncated = false;
-                const walk = async (prefix: string, depth: number): Promise<void> => {
+                let rootListError: string | null = null;
+                const walk = async (prefix: string, depth: number, isRootCall: boolean): Promise<void> => {
                     if (rows.length >= MAX_TREE_ENTRIES) {
                         truncated = true;
                         return;
                     }
                     const listed = await files.list(toProjectAddress(prefix));
-                    if (!listed.ok || "kind" in listed.value) return;
+                    if (!listed.ok) {
+                        if (isRootCall && prefix) {
+                            rootListError = `无法列出目录 ${prefix}: ${listed.detail || listed.code}`;
+                        }
+                        return;
+                    }
+                    if ("kind" in listed.value) {
+                        if (isRootCall && prefix) {
+                            rootListError = `目标路径 ${prefix} 是文件而非目录`;
+                        }
+                        return;
+                    }
                     for (const entry of listed.value.entries) {
                         if (rows.length >= MAX_TREE_ENTRIES) {
                             truncated = true;
                             break;
                         }
-                        if (SKIP_DIRS.has(entry.name) || (entry.kind === "directory" && entry.name.startsWith("."))) {
+                        if (
+                            SKIP_DIRS.has(entry.name.toLowerCase()) ||
+                            (entry.kind === "directory" && entry.name.startsWith("."))
+                        ) {
                             continue;
                         }
                         const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
@@ -418,11 +468,12 @@ export async function executeNeuroBookTool(
                             ...(entry.role ? {role: entry.role} : {}),
                         });
                         if (entry.kind === "directory" && depth < maxDepth) {
-                            await walk(rel, depth + 1);
+                            await walk(rel, depth + 1, false);
                         }
                     }
                 };
-                await walk(startDir, 1);
+                await walk(startDir, 1, true);
+                if (rootListError) return textErr(rootListError);
                 return textOk({root: startDir || ".", count: rows.length, truncated, entries: rows});
             }
 
@@ -455,6 +506,11 @@ export async function executeNeuroBookTool(
                 if (!newName || newName.includes("/") || newName.includes("\\") || newName === "." || newName === "..") {
                     return textErr("新名称不合法（不能包含路径分隔符）");
                 }
+                if (RESERVED_PATH_SEGMENTS.has(newName.toLowerCase())) {
+                    return textErr("不能重命名为内部保留目录名");
+                }
+                const portableErr = validatePortableRelativePath(newName);
+                if (portableErr) return textErr(portableErr);
                 const res = await files.group({title: `AGY 重命名：${path} → ${newName}`}, (scoped) =>
                     scoped.rename(toProjectAddress(path), newName),
                 );
@@ -516,6 +572,8 @@ export async function executeNeuroBookTool(
                     const src = sanitizeProjectRelativePath(typeof r.source === "string" ? r.source : "");
                     const dst = sanitizeProjectRelativePath(typeof r.target === "string" ? r.target : "");
                     if (!src || !dst) return textErr("source 或 target 路径无效");
+                    const portableErr = validatePortableRelativePath(dst);
+                    if (portableErr) return textErr(portableErr);
                     normalizedItems.push({
                         source: toProjectAddress(src),
                         target: toProjectAddress(dst),
@@ -546,26 +604,36 @@ export async function executeNeuroBookTool(
                 let totalLatin = 0;
                 let totalNonWs = 0;
                 let truncated = false;
+                let rootListError: string | null = null;
                 const fileStats: Array<{path: string; cjkChars: number; nonWhitespaceChars: number}> = [];
 
-                const walkCount = async (prefix: string, depth: number): Promise<void> => {
+                const walkCount = async (prefix: string, depth: number, isRootCall: boolean): Promise<void> => {
                     if (fileStats.length >= MAX_WORD_COUNT_FILES) {
                         truncated = true;
                         return;
                     }
                     const listed = await files.list(toProjectAddress(prefix));
-                    if (!listed.ok || "kind" in listed.value) return;
+                    if (!listed.ok) {
+                        if (isRootCall && prefix) {
+                            rootListError = `路径不存在或无法读取: ${prefix} (${listed.detail || listed.code})`;
+                        }
+                        return;
+                    }
+                    if ("kind" in listed.value) return;
                     for (const entry of listed.value.entries) {
                         if (fileStats.length >= MAX_WORD_COUNT_FILES) {
                             truncated = true;
                             break;
                         }
-                        if (SKIP_DIRS.has(entry.name) || (entry.kind === "directory" && entry.name.startsWith("."))) {
+                        if (
+                            SKIP_DIRS.has(entry.name.toLowerCase()) ||
+                            (entry.kind === "directory" && entry.name.startsWith("."))
+                        ) {
                             continue;
                         }
                         const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
                         if (entry.kind === "directory" && depth < 5) {
-                            await walkCount(rel, depth + 1);
+                            await walkCount(rel, depth + 1, false);
                         } else if (
                             entry.kind === "file" &&
                             (entry.body || entry.role === "body" || COUNTABLE_EXTS.some((ext) => entry.name.toLowerCase().endsWith(ext)))
@@ -584,7 +652,8 @@ export async function executeNeuroBookTool(
                         }
                     }
                 };
-                await walkCount(target, 1);
+                await walkCount(target, 1, true);
+                if (rootListError) return textErr(rootListError);
                 return textOk({
                     scope: target || ".",
                     fileCount: fileStats.length,
@@ -610,10 +679,17 @@ import {createInterface} from "node:readline";
 
 const url = process.env.NB_MCP_URL;
 const token = process.env.NB_MCP_TOKEN;
+const abortController = new AbortController();
+
+process.stdout.on("error", () => {
+    abortController.abort();
+    process.exitCode = 0;
+});
 
 const rl = createInterface({input: process.stdin, crlfDelay: Infinity});
 
 function sendJson(obj) {
+    if (process.stdout.destroyed) return;
     process.stdout.write(JSON.stringify(obj) + "\\n");
 }
 
@@ -636,14 +712,15 @@ rl.on("line", async (line) => {
                 "authorization": "Bearer " + token,
             },
             body: trimmed,
+            signal: abortController.signal,
         });
         if (isNotification) return;
         const text = await res.text();
-        if (text.trim()) {
+        if (text.trim() && !process.stdout.destroyed) {
             process.stdout.write(text.trim() + "\\n");
         }
     } catch (err) {
-        if (!isNotification) {
+        if (!isNotification && !abortController.signal.aborted) {
             sendJson({
                 jsonrpc: "2.0",
                 id,
@@ -654,6 +731,7 @@ rl.on("line", async (line) => {
 });
 
 rl.on("close", () => {
+    abortController.abort();
     process.exitCode = 0;
 });
 `;
@@ -718,7 +796,7 @@ export async function handleMcpRpcMessage(
                 },
                 serverInfo: {
                     name: "neurobook-workspace",
-                    version: "0.4.3",
+                    version: plugin.version,
                 },
             },
         };
@@ -802,14 +880,20 @@ export async function startNeuroBookMcpBridge(
             res.writeHead(200, {"content-type": "application/json"});
             res.end(body);
         } catch (error) {
-            res.writeHead(400, {"content-type": "application/json"});
-            res.end(
-                JSON.stringify({
-                    jsonrpc: "2.0",
-                    id: null,
-                    error: {code: -32700, message: error instanceof Error ? error.message : String(error)},
-                }),
-            );
+            if (!res.headersSent && !res.writableEnded) {
+                try {
+                    res.writeHead(400, {"content-type": "application/json"});
+                    res.end(
+                        JSON.stringify({
+                            jsonrpc: "2.0",
+                            id: null,
+                            error: {code: -32700, message: error instanceof Error ? error.message : String(error)},
+                        }),
+                    );
+                } catch {
+                    // socket already destroyed
+                }
+            }
         }
     });
 
@@ -857,10 +941,22 @@ export async function startNeuroBookMcpBridge(
             } catch {
                 // ignore
             }
-            try {
-                rmSync(bridgeScriptPath, {force: true});
-            } catch {
-                // ignore
+            const tryRemoveScript = (): boolean => {
+                try {
+                    rmSync(bridgeScriptPath, {force: true});
+                    return true;
+                } catch {
+                    return false;
+                }
+            };
+            // On Windows, a child MCP bridge process may still hold the file handle briefly on stop
+            if (!tryRemoveScript()) {
+                for (const delay of [400, 1500]) {
+                    const retryTimer = setTimeout(() => {
+                        tryRemoveScript();
+                    }, delay);
+                    retryTimer.unref?.();
+                }
             }
         },
     };

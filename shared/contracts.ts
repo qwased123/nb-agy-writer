@@ -361,6 +361,7 @@ export const WriterMetaSchema = Type.Object(
         queuedMessages: Type.Optional(Type.Array(QueuedMessageSchema)),
         rulesLoaded: Type.Optional(RulesLoadedInfoSchema),
         mcpEnabled: Type.Optional(Type.Boolean()),
+        worldToolsEnabled: Type.Optional(Type.Boolean()),
         usage: Type.Union([UsageInfoSchema, Type.Null()]),
         sessions: Type.Array(SessionSummarySchema),
     },

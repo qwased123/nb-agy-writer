@@ -79,6 +79,7 @@ describe("markdown-parser", () => {
             );
         }
         assert.equal(normalizeProjectHref("../secret.md"), null);
+        assert.equal(normalizeProjectHref("chapters/%E7%AC%AC1%E7%AB%A0.md"), "chapters/第1章.md");
     });
 
     it("promotes 1-3 standalone stickers to stickerBlock and keeps 4+ or mixed text inline", () => {
@@ -118,6 +119,23 @@ describe("markdown-parser", () => {
             assert.ok(strong.children.some((n) => n.type === "code" && n.value === "**"));
             const multiTickCode = blocks[0].children.find((n) => n.type === "code");
             assert.ok(multiTickCode && multiTickCode.type === "code" && multiTickCode.value.includes("`"));
+        }
+
+        // Emphasis containing inline code with `*` and ATX heading preserving `#` in `C#`
+        const edgeMd = "# C# 语法\n\n*斜体 `a*b` 结尾*";
+        const edgeBlocks = parseMarkdown(edgeMd);
+        assert.equal(edgeBlocks[0].type, "heading");
+        if (edgeBlocks[0].type === "heading") {
+            assert.equal(edgeBlocks[0].children[0]?.type, "text");
+            if (edgeBlocks[0].children[0]?.type === "text") {
+                assert.equal(edgeBlocks[0].children[0].value, "C# 语法");
+            }
+        }
+        assert.equal(edgeBlocks[1].type, "paragraph");
+        if (edgeBlocks[1].type === "paragraph") {
+            const em = edgeBlocks[1].children.find((n) => n.type === "em");
+            assert.ok(em && em.type === "em");
+            assert.ok(em.children.some((n) => n.type === "code" && n.value === "a*b"));
         }
     });
 });

@@ -220,13 +220,45 @@ export function createAgyWriterStore(remote: AgyWriterRemoteClient): AgyWriterSt
     const draftText = ref("");
     const inputHistory = ref<string[]>([]);
 
+    const MAX_IMAGE_PREVIEW_CACHE = 40;
     const imagePreviewCache = new Map<string, string>();
     let stickersPromptProvider: (() => Promise<string | null>) | null = null;
     let localImgCounter = 0;
 
     let subscription: RemoteSubscription | null = null;
+    let subscribePromise: Promise<void> | null = null;
     let initPromise: Promise<void> | null = null;
+    let sendingPrompt = false;
     let disposed = false;
+
+    const rememberImagePreview = (attachmentId: string, previewUrl: string): void => {
+        if (imagePreviewCache.has(attachmentId)) {
+            imagePreviewCache.delete(attachmentId);
+        }
+        imagePreviewCache.set(attachmentId, previewUrl);
+        while (imagePreviewCache.size > MAX_IMAGE_PREVIEW_CACHE) {
+            const oldestKey = imagePreviewCache.keys().next().value;
+            if (oldestKey === undefined) break;
+            imagePreviewCache.delete(oldestKey);
+        }
+    };
+
+    const pruneImagePreviewCache = (): void => {
+        const referenced = new Set<string>();
+        for (const img of stagedImages.value) {
+            if (img.attachmentId) referenced.add(img.attachmentId);
+        }
+        for (const msg of snapshot.value.messages) {
+            for (const img of msg.images ?? []) {
+                referenced.add(img.attachmentId);
+            }
+        }
+        for (const key of imagePreviewCache.keys()) {
+            if (!referenced.has(key)) {
+                imagePreviewCache.delete(key);
+            }
+        }
+    };
 
     // Coalesce high-frequency streaming text_delta events into animation frames
     let pendingDeltaRevision = 0;
@@ -433,20 +465,32 @@ export function createAgyWriterStore(remote: AgyWriterRemoteClient): AgyWriterSt
 
     const ensureSubscribed = async (): Promise<void> => {
         if (subscription) return;
-        const sub = await remote.subscribe(handleEvent, () => {
-            void syncState();
+        if (subscribePromise) return subscribePromise;
+
+        subscribePromise = (async () => {
+            const sub = await remote.subscribe(handleEvent, () => {
+                void syncState();
+            });
+            if (disposed) {
+                if (sub.ok) sub.value.release();
+                return;
+            }
+            if (!sub.ok) {
+                synced.value = false;
+                problem.value = describeFailure(sub);
+                return;
+            }
+            if (subscription) {
+                sub.value.release();
+                return;
+            }
+            subscription = sub.value;
+            synced.value = true;
+        })().finally(() => {
+            subscribePromise = null;
         });
-        if (disposed) {
-            if (sub.ok) sub.value.release();
-            return;
-        }
-        if (!sub.ok) {
-            synced.value = false;
-            problem.value = describeFailure(sub);
-            return;
-        }
-        subscription = sub.value;
-        synced.value = true;
+
+        return subscribePromise;
     };
 
     const ensureStarted = async (): Promise<void> => {
@@ -504,6 +548,7 @@ export function createAgyWriterStore(remote: AgyWriterRemoteClient): AgyWriterSt
         if (res.ok) {
             applySnapshot(res.value, true);
             stagedImages.value = [];
+            pruneImagePreviewCache();
         } else {
             problem.value = describeFailure(res);
         }
@@ -517,6 +562,7 @@ export function createAgyWriterStore(remote: AgyWriterRemoteClient): AgyWriterSt
         if (res.ok) {
             applySnapshot(res.value, true);
             stagedImages.value = [];
+            pruneImagePreviewCache();
         } else {
             problem.value = describeFailure(res);
         }
@@ -585,7 +631,7 @@ export function createAgyWriterStore(remote: AgyWriterRemoteClient): AgyWriterSt
         if (disposed) return;
 
         if (res.ok) {
-            imagePreviewCache.set(res.value.attachmentId, prepared.previewDataUrl);
+            rememberImagePreview(res.value.attachmentId, prepared.previewDataUrl);
             stagedImages.value = stagedImages.value.map((item) =>
                 item.localId === localId
                     ? {
@@ -610,6 +656,7 @@ export function createAgyWriterStore(remote: AgyWriterRemoteClient): AgyWriterSt
         const target = stagedImages.value.find((i) => i.localId === localId);
         stagedImages.value = stagedImages.value.filter((i) => i.localId !== localId);
         if (target?.attachmentId) {
+            imagePreviewCache.delete(target.attachmentId);
             await remote.removeStagedImage({attachmentId: target.attachmentId});
         }
     };
@@ -626,6 +673,7 @@ export function createAgyWriterStore(remote: AgyWriterRemoteClient): AgyWriterSt
         overridePaths?: ReadonlyArray<string>,
         options?: {readonly queueIfBusy?: boolean},
     ): Promise<void> => {
+        if (sendingPrompt) return;
         const raw = (overrideText ?? draftText.value).trim();
         const readyImages =
             overrideText === undefined
@@ -633,9 +681,6 @@ export function createAgyWriterStore(remote: AgyWriterRemoteClient): AgyWriterSt
                 : [];
         if (!raw && readyImages.length === 0) return;
         if (overrideText === undefined && hasUploadingImages.value) return;
-
-        problem.value = null;
-        await ensureStarted();
 
         const attachments =
             overridePaths !== undefined ? [...overridePaths] : [...attachedPaths.value];
@@ -648,42 +693,60 @@ export function createAgyWriterStore(remote: AgyWriterRemoteClient): AgyWriterSt
             thumbDataUrl: i.thumbDataUrl,
         }));
 
+        const restoreDraftOnFailure = (): void => {
+            if (overrideText !== undefined) return;
+            if (!draftText.value) {
+                draftText.value = raw;
+            }
+            if (attachments.length > 0) {
+                attachedPaths.value = [...new Set([...attachments, ...attachedPaths.value])];
+            }
+            if (prevImages.length > 0) {
+                const prevIds = new Set(prevImages.map((i) => i.localId));
+                stagedImages.value = [
+                    ...prevImages,
+                    ...stagedImages.value.filter((cur) => !prevIds.has(cur.localId)),
+                ];
+            }
+        };
+
+        // Clear draft immediately before async connect/send so user input during connect isn't lost
         if (overrideText === undefined) {
             draftText.value = "";
             attachedPaths.value = [];
             stagedImages.value = [];
         }
 
-        const stickersPrompt = raw.startsWith("/new") ? await resolveStickersPrompt() : undefined;
-        const res = await remote.sendPrompt({
-            text: raw,
-            ...(attachments.length > 0 ? {attachedPaths: attachments} : {}),
-            ...(imagePayload.length > 0 ? {imageAttachments: imagePayload} : {}),
-            ...(options?.queueIfBusy ? {queueIfBusy: true} : {}),
-            ...(stickersPrompt ? {stickersPrompt} : {}),
-        });
-        if (disposed) return;
+        sendingPrompt = true;
+        problem.value = null;
+        try {
+            await ensureStarted();
+            if (disposed) return;
 
-        if (!res.ok) {
-            if (overrideText === undefined) {
-                if (!draftText.value) {
-                    draftText.value = raw;
-                }
-                if (attachments.length > 0) {
-                    attachedPaths.value = [...new Set([...attachments, ...attachedPaths.value])];
-                }
-                if (prevImages.length > 0) {
-                    const prevIds = new Set(prevImages.map((i) => i.localId));
-                    stagedImages.value = [
-                        ...prevImages,
-                        ...stagedImages.value.filter((cur) => !prevIds.has(cur.localId)),
-                    ];
-                }
+            const stickersPrompt = raw.startsWith("/new") ? await resolveStickersPrompt() : undefined;
+            const res = await remote.sendPrompt({
+                text: raw,
+                ...(attachments.length > 0 ? {attachedPaths: attachments} : {}),
+                ...(imagePayload.length > 0 ? {imageAttachments: imagePayload} : {}),
+                ...(options?.queueIfBusy ? {queueIfBusy: true} : {}),
+                ...(stickersPrompt ? {stickersPrompt} : {}),
+            });
+            if (disposed) return;
+
+            if (!res.ok) {
+                restoreDraftOnFailure();
+                problem.value = describeFailure(res);
+                return;
             }
-            problem.value = describeFailure(res);
-            return;
+            if (raw) pushHistory(raw);
+        } catch (error) {
+            if (!disposed) {
+                restoreDraftOnFailure();
+                problem.value = error instanceof Error ? error.message : String(error);
+            }
+        } finally {
+            sendingPrompt = false;
         }
-        if (raw) pushHistory(raw);
     };
 
     const cancelQueuedMessage = async (queueId: string): Promise<void> => {

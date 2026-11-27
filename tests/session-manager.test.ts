@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import {resolve} from "node:path";
 import {describe, it} from "node:test";
 
-import {AcpClient} from "../backend/acp-client";
+import {AcpClient, buildAcpSpawnSpec, resolveAgyBinary} from "../backend/acp-client";
 import type {AcpTransport} from "../backend/acp-client";
 import {sanitizeProjectRelativePath} from "../backend/plugin";
 import {
@@ -66,16 +66,50 @@ describe("normalizeCwdPath & sanitizeProjectRelativePath", () => {
         assert.equal(normalizeCwdPath("/workspace/小说/book1/"), expectedPosixBook1);
         assert.equal(normalizeCwdPath("C:\\Users\\%E5%B0%8F%E8%AF%B4\\Book1\\"), "c:/users/小说/book1");
         assert.equal(isSameProjectRoot("C:\\Users\\Author\\Book\\", "c:/Users/Author/Book"), true);
-        assert.equal(toDisplayPath("C:\\Users\\Author\\Book\\chapters\\ch01.md", "c:\\Users\\Author\\Book"), "chapters/ch01.md");
+        assert.equal(isSameProjectRoot("file:///C:/Users/Author/Book", "\\\\?\\C:\\Users\\Author\\Book\\"), true);
+        assert.equal(isSameProjectRoot("/C:/Users/Author/Book", "C:\\Users\\Author\\sub\\..\\Book"), true);
+        assert.equal(isSameProjectRoot("/workspace/100%20real/book", "/workspace/100%20real/book"), true);
+        assert.equal(
+            toDisplayPath("C:\\Users\\Author\\Book\\a\\..\\chapters\\ch01.md", "c:\\Users\\Author\\Book"),
+            "chapters/ch01.md",
+        );
     });
 
-    it("rejects traversal and reserved internal segments, normalizes safe project paths", () => {
+    it("resolves Windows agy binary safely without matching extensionless POSIX scripts and quotes cmd.exe paths", () => {
+        const existing = new Set([
+            "C:\\Users\\Alice\\.local\\bin\\agy",
+            "C:\\Program Files\\Antigravity\\bin\\agy.cmd",
+        ]);
+        const winPath = resolveAgyBinary("agy", {
+            platform: "win32",
+            homeDir: "C:\\Users\\Alice",
+            env: {Path: '"C:\\Program Files\\Antigravity\\bin";C:\\Windows\\System32'},
+            fileExists: (p) => existing.has(p.replace(/\//g, "\\")),
+        });
+        assert.equal(winPath.replace(/\//g, "\\"), "C:\\Program Files\\Antigravity\\bin\\agy.cmd");
+
+        // Strip surrounding quotes copied from Windows Explorer
+        assert.equal(
+            resolveAgyBinary('"C:\\Tools\\agy.exe"', {platform: "win32", fileExists: () => true}),
+            "C:\\Tools\\agy.exe",
+        );
+
+        const spec = buildAcpSpawnSpec("C:\\Users\\John & Jane\\npm\\agy.cmd", "win32", "C:\\Windows\\System32\\cmd.exe");
+        assert.equal(spec.windowsVerbatimArguments, true);
+        assert.equal(spec.command, "C:\\Windows\\System32\\cmd.exe");
+        assert.deepEqual(spec.args, ["/d", "/s", "/c", '""C:\\Users\\John & Jane\\npm\\agy.cmd" acp --stdio"']);
+    });
+
+    it("rejects traversal, drive prefixes, and case-insensitive reserved segments", () => {
         assert.equal(sanitizeProjectRelativePath("project://chapters/第1章.md"), "chapters/第1章.md");
         assert.equal(sanitizeProjectRelativePath("./outline.md"), "outline.md");
         assert.equal(sanitizeProjectRelativePath("../etc/passwd"), null);
         assert.equal(sanitizeProjectRelativePath("chapters/../../secret.md"), null);
         assert.equal(sanitizeProjectRelativePath(".git/config"), null);
+        assert.equal(sanitizeProjectRelativePath(".GIT/config"), null);
         assert.equal(sanitizeProjectRelativePath(".nbook/storage.sqlite"), null);
+        assert.equal(sanitizeProjectRelativePath(".NBOOK/storage.sqlite"), null);
+        assert.equal(sanitizeProjectRelativePath("C:\\Users\\book\\ch1.md"), null);
         assert.equal(sanitizeProjectRelativePath(""), null);
     });
 });
@@ -142,7 +176,7 @@ describe("AcpClient", () => {
         });
     });
 
-    it("rejects pending calls if disconnected", async () => {
+    it("rejects pending calls if disconnected or timed out", async () => {
         const fake = createFakeTransport();
         let reasonSeen = "";
         const client = new AcpClient(fake.transport, {
@@ -151,6 +185,8 @@ describe("AcpClient", () => {
                 reasonSeen = r;
             },
         });
+        await assert.rejects(client.request("initialize", {}, 25), /超时/);
+
         const pending = client.request("session/prompt", {});
         fake.transport.close();
         await assert.rejects(pending, /closed-by-caller/);
@@ -613,6 +649,156 @@ describe("AgySessionManager", () => {
             );
             assert.ok(fake.written.some((m) => m.method === "session/cancel"));
         } finally {
+            clearInterval(timer);
+            mgr.dispose();
+        }
+    });
+
+    it("ignores delayed disconnect from old client on reconnect, supersedes hung connect, queues concurrent permissions, and prevents concurrent sendPrompt races", async () => {
+        // 1. Delayed close on old transport must not tear down the newly connected client
+        const transports: Array<{
+            transport: AcpTransport;
+            written: Array<Record<string, unknown>>;
+            pushIncoming: (msg: unknown) => void;
+            triggerAsyncClose: (reason: string) => void;
+        }> = [];
+
+        const makeDelayedTransport = () => {
+            const lineListeners = new Set<(line: string) => void>();
+            const closeListeners = new Set<(reason: string) => void>();
+            const written: Array<Record<string, unknown>> = [];
+            let closed = false;
+            const transport: AcpTransport = {
+                writeLine(line: string) {
+                    if (closed) throw new Error("closed");
+                    written.push(JSON.parse(line) as Record<string, unknown>);
+                },
+                close() {
+                    // Simulate real OS subprocess: close does NOT fire synchronously
+                },
+                onLine(fn) {
+                    lineListeners.add(fn);
+                },
+                onClose(fn) {
+                    closeListeners.add(fn);
+                },
+                stderrTail() {
+                    return "";
+                },
+            };
+            const entry = {
+                transport,
+                written,
+                pushIncoming: (msg: unknown) => {
+                    const line = JSON.stringify(msg);
+                    for (const fn of lineListeners) fn(line);
+                },
+                triggerAsyncClose: (reason: string) => {
+                    if (closed) return;
+                    closed = true;
+                    for (const fn of closeListeners) fn(reason);
+                },
+            };
+            transports.push(entry);
+            return entry;
+        };
+
+        let hangFirstInit = true;
+        let releaseRead: (() => void) | null = null;
+        const mgr = new AgySessionManager({
+            projectRoot: "/workspace/书籍/测试书",
+            persistence: {read: async () => null, save: async () => {}},
+            getConfig: () => ({defaultModel: "", defaultMode: "default", systemPrompt: "", agyBinary: "agy"}),
+            readWorkspaceFile: async () =>
+                new Promise<string>((resolve) => {
+                    releaseRead = () => resolve("附件正文");
+                }),
+            spawnTransport: () => makeDelayedTransport().transport,
+            emitEvent: () => {},
+            logWarn: () => {},
+        });
+
+        const timer = setInterval(() => {
+            for (let idx = 0; idx < transports.length; idx += 1) {
+                const t = transports[idx];
+                if (idx === 0 && hangFirstInit) continue; // keep first connect hung
+                for (const msg of [...t.written]) {
+                    const id = msg.id as number | undefined;
+                    const method = msg.method as string | undefined;
+                    if (id === undefined || !method || (msg as {__replied?: boolean}).__replied) continue;
+                    if (method === "session/prompt") continue;
+                    (msg as {__replied?: boolean}).__replied = true;
+                    if (method === "initialize") {
+                        t.pushIncoming({jsonrpc: "2.0", id, result: {protocolVersion: 1}});
+                    } else if (method === "session/list") {
+                        t.pushIncoming({jsonrpc: "2.0", id, result: {sessions: []}});
+                    } else if (method === "session/new") {
+                        t.pushIncoming({jsonrpc: "2.0", id, result: {sessionId: `s-${String(idx)}`}});
+                    }
+                }
+            }
+        }, 5);
+
+        try {
+            // Start hung connect(false), then supersede with connect(true)
+            const hungAttempt = mgr.connect(false);
+            const hungRejected = assert.rejects(hungAttempt, /closed/);
+            await new Promise((r) => setTimeout(r, 20));
+            const recovered = await mgr.connect(true);
+            await hungRejected;
+            assert.equal(recovered.meta.connected, true);
+            assert.equal(recovered.meta.activeSessionId, "s-1");
+
+            // Now fire delayed exit from old transport 0: must NOT disrupt active client 1!
+            transports[0].triggerAsyncClose("exit code=null signal=SIGTERM");
+            assert.equal(mgr.getSnapshot().meta.connected, true);
+            assert.equal(mgr.getSnapshot().meta.lastError, null);
+
+            // Concurrent sendPrompt while first call is awaiting readWorkspaceFile must be rejected as BUSY
+            const firstSend = mgr.sendPrompt("第一条", ["ch1.md"]);
+            await new Promise((r) => setTimeout(r, 10));
+            await assert.rejects(mgr.sendPrompt("第二条"), /BUSY/);
+            releaseRead!();
+            await firstSend;
+
+            // Concurrent permission requests must be queued rather than overwriting each other
+            transports[1].pushIncoming({
+                jsonrpc: "2.0",
+                id: "perm-1",
+                method: "session/request_permission",
+                params: {
+                    sessionId: "s-1",
+                    toolCall: {toolCallId: "tc-1", name: "edit_file", kind: "edit"},
+                    options: [{optionId: "allow", name: "Allow", kind: "allow_once"}],
+                },
+            });
+            transports[1].pushIncoming({
+                jsonrpc: "2.0",
+                id: "perm-2",
+                method: "session/request_permission",
+                params: {
+                    sessionId: "s-1",
+                    toolCall: {toolCallId: "tc-2", name: "edit_file", kind: "edit"},
+                    options: [{optionId: "allow", name: "Allow", kind: "allow_once"}],
+                },
+            });
+
+            const snap1 = mgr.getSnapshot();
+            assert.equal(snap1.pendingPermission?.toolCallId, "tc-1");
+            await mgr.replyPermission(snap1.pendingPermission!.requestId, "allow");
+
+            const snap2 = mgr.getSnapshot();
+            assert.equal(snap2.meta.turnStatus, "waiting_permission");
+            assert.equal(snap2.pendingPermission?.toolCallId, "tc-2");
+            await mgr.replyPermission(snap2.pendingPermission!.requestId, "allow");
+
+            const snap3 = mgr.getSnapshot();
+            assert.equal(snap3.pendingPermission, null);
+            assert.equal(snap3.meta.turnStatus, "running");
+            assert.ok(transports[1].written.some((m) => m.id === "perm-1"));
+            assert.ok(transports[1].written.some((m) => m.id === "perm-2"));
+        } finally {
+            hangFirstInit = false;
             clearInterval(timer);
             mgr.dispose();
         }

@@ -1,4 +1,4 @@
-import {isAbsolute, relative, resolve} from "node:path";
+import {isAbsolute, relative, resolve, win32} from "node:path";
 
 import {AcpClient, spawnAcpTransport} from "./acp-client";
 import type {
@@ -55,6 +55,7 @@ export interface SessionManagerDeps {
         readonly mcpEnabled: boolean;
     }) => Promise<{readonly prompt: string; readonly rulesLoaded: RulesLoadedInfo}>;
     readonly getMcpServers?: () => ReadonlyArray<AcpMcpServerConfig>;
+    readonly isWorldToolsEnabled?: () => boolean;
     readonly spawnTransport?: (binary: string, cwd: string) => AcpTransport;
     readonly emitEvent: (event: WriterStreamEvent) => void;
     readonly logWarn: (event: string, message: string, data?: Record<string, unknown>) => void;
@@ -87,6 +88,48 @@ interface InternalQueuedMessage {
 }
 
 const WIN_ABS_PATH_RE = /^[A-Za-z]:[\\/]/;
+const WIN_UNC_PATH_RE = /^\\\\[^\\]+\\[^\\]+/;
+
+function stripPathWrappers(rawPath: string): string {
+    let p = rawPath.trim();
+    if (/^file:\/\/\//i.test(p)) {
+        p = p.slice("file:///".length);
+        // Preserve leading slash for POSIX `file:///home/...` while turning `file:///C:/...` into `C:/...`
+        if (!WIN_ABS_PATH_RE.test(p)) {
+            p = `/${p}`;
+        }
+    }
+    if (p.startsWith("\\\\?\\UNC\\")) {
+        p = `\\\\${p.slice("\\\\?\\UNC\\".length)}`;
+    } else if (p.startsWith("\\\\?\\")) {
+        p = p.slice("\\\\?\\".length);
+    }
+    if (/^\/[A-Za-z]:[\\/]/.test(p)) {
+        p = p.slice(1);
+    }
+    return p;
+}
+
+function normalizeWindowsPathString(winPath: string): string {
+    const normalized = win32.normalize(winPath).replace(/\\/g, "/");
+    // Keep drive root as `c:/`, strip trailing slashes for subdirectories
+    if (/^[A-Za-z]:\/$/.test(normalized)) {
+        return normalized.toLowerCase();
+    }
+    return normalized.replace(/\/+$/, "").toLowerCase();
+}
+
+function normalizeCwdRaw(rawCwd: string): string {
+    const unwrapped = stripPathWrappers(rawCwd);
+    if (WIN_ABS_PATH_RE.test(unwrapped) || WIN_UNC_PATH_RE.test(unwrapped)) {
+        return normalizeWindowsPathString(unwrapped);
+    }
+    const resolved = resolve(unwrapped);
+    if (process.platform === "win32" || WIN_ABS_PATH_RE.test(resolved) || WIN_UNC_PATH_RE.test(resolved)) {
+        return normalizeWindowsPathString(resolved);
+    }
+    return resolved;
+}
 
 export function normalizeCwdPath(rawCwd: string): string {
     let decoded = rawCwd;
@@ -95,15 +138,14 @@ export function normalizeCwdPath(rawCwd: string): string {
     } catch {
         decoded = rawCwd;
     }
-    if (WIN_ABS_PATH_RE.test(decoded)) {
-        const normalizedSlashes = decoded.replace(/\\/g, "/").replace(/\/+$/, "");
-        return normalizedSlashes.toLowerCase();
-    }
-    const resolved = resolve(decoded);
-    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+    return normalizeCwdRaw(decoded);
 }
 
 export function isSameProjectRoot(rawCwd: string, projectRoot: string): boolean {
+    const normProject = normalizeCwdRaw(projectRoot);
+    if (normalizeCwdRaw(rawCwd) === normProject) return true;
+    // Fallback: ACP may percent-encode UTF-8 segments in session/list `cwd`
+    if (normalizeCwdPath(rawCwd) === normProject) return true;
     return normalizeCwdPath(rawCwd) === normalizeCwdPath(projectRoot);
 }
 
@@ -186,29 +228,36 @@ export function computeLineDiffStats(oldText: string, newText: string): {addedLi
 }
 
 export function toDisplayPath(rawPath: string, projectRoot: string): string {
-    const trimmed = rawPath.trim();
+    const trimmed = stripPathWrappers(rawPath);
     if (!trimmed) return "";
 
-    // Handle Windows absolute paths cleanly even when running tests on POSIX
-    if (WIN_ABS_PATH_RE.test(trimmed) && WIN_ABS_PATH_RE.test(projectRoot.trim())) {
-        const normRoot = projectRoot.trim().replace(/\\/g, "/").replace(/\/+$/, "");
-        const normTarget = trimmed.replace(/\\/g, "/");
+    const unwrappedRoot = stripPathWrappers(projectRoot);
+    // Handle Windows absolute/UNC paths cleanly even when running tests on POSIX
+    if (
+        (WIN_ABS_PATH_RE.test(trimmed) || WIN_UNC_PATH_RE.test(trimmed)) &&
+        (WIN_ABS_PATH_RE.test(unwrappedRoot) || WIN_UNC_PATH_RE.test(unwrappedRoot))
+    ) {
+        const normRoot = win32.normalize(unwrappedRoot).replace(/\\/g, "/").replace(/\/+$/, "");
+        const normTarget = win32.normalize(trimmed).replace(/\\/g, "/").replace(/\/+$/, "");
+        if (normTarget.toLowerCase() === normRoot.toLowerCase()) {
+            return ".";
+        }
         if (normTarget.toLowerCase().startsWith(`${normRoot.toLowerCase()}/`)) {
             return normTarget.slice(normRoot.length + 1);
         }
         return normTarget;
     }
 
-    if (!isAbsolute(trimmed) && !WIN_ABS_PATH_RE.test(trimmed)) {
+    if (!isAbsolute(trimmed) && !WIN_ABS_PATH_RE.test(trimmed) && !WIN_UNC_PATH_RE.test(trimmed)) {
         return trimmed.replace(/\\/g, "/").replace(/^\.\//, "");
     }
-    const resolvedRoot = resolve(projectRoot);
+    const resolvedRoot = resolve(unwrappedRoot);
     const resolvedTarget = resolve(trimmed);
     const rel = relative(resolvedRoot, resolvedTarget);
     if (rel && !rel.startsWith("..") && !isAbsolute(rel)) {
         return rel.replace(/\\/g, "/");
     }
-    return trimmed;
+    return trimmed.replace(/\\/g, "/");
 }
 
 function extractPathFromRawInput(rawInput: unknown, projectRoot: string): string | null {
@@ -367,6 +416,8 @@ export class AgySessionManager {
     #deps: SessionManagerDeps;
     #client: AcpClient | null = null;
     #connectPromise: Promise<WriterSnapshot> | null = null;
+    #connectSeq = 0;
+    #dispatching = false;
     #disposed = false;
     #revision = 1;
     #msgCounter = 0;
@@ -395,10 +446,10 @@ export class AgySessionManager {
     #activeAssistantId: string | null = null;
     #activeTurnStartedAt = 0;
     #replayRole: "user" | "assistant" | null = null;
-    #pendingPermission: {
+    #pendingPermissions: Array<{
         readonly rawId: string | number;
         readonly payload: PendingPermission;
-    } | null = null;
+    }> = [];
 
     #stagedImages = new Map<string, StagedImageEntry>();
     #queuedMessages: InternalQueuedMessage[] = [];
@@ -465,14 +516,15 @@ export class AgySessionManager {
             };
         }
 
+        const activePerm = this.#pendingPermissions[0]?.payload ?? null;
         return {
             revision: this.#revision,
             meta: this.#buildMeta(),
             messages: clonedMessages,
-            pendingPermission: this.#pendingPermission
+            pendingPermission: activePerm
                 ? {
-                      ...this.#pendingPermission.payload,
-                      ...(this.#pendingPermission.payload.diff ? {diff: {...this.#pendingPermission.payload.diff}} : {}),
+                      ...activePerm,
+                      ...(activePerm.diff ? {diff: {...activePerm.diff}} : {}),
                   }
                 : null,
         };
@@ -486,6 +538,8 @@ export class AgySessionManager {
             imageCount: q.imageAttachments.length,
             createdAt: q.createdAt,
         }));
+        const mcpEnabled = (this.#deps.getMcpServers?.().length ?? 0) > 0;
+        const worldToolsEnabled = mcpEnabled && Boolean(this.#deps.isWorldToolsEnabled?.());
         return {
             connected: this.#connected,
             connecting: this.#connecting,
@@ -503,7 +557,8 @@ export class AgySessionManager {
             availableCommands: [...this.#availableCommands],
             queuedMessages: queued,
             rulesLoaded: {...this.#rulesLoaded},
-            mcpEnabled: (this.#deps.getMcpServers?.().length ?? 0) > 0,
+            mcpEnabled,
+            worldToolsEnabled,
             usage: this.#usage ? {...this.#usage} : null,
             sessions: [...this.#sessions],
         };
@@ -617,20 +672,34 @@ export class AgySessionManager {
         if (!force && this.#connected && this.#client && !this.#client.isClosed && this.#activeSessionId) {
             return this.getSnapshot();
         }
-        if (this.#connectPromise) return this.#connectPromise;
-
-        this.#connectPromise = this.#doConnect(force, stickersPrompt).finally(() => {
+        if (force) {
+            // Force reconnect must supersede any hung in-flight connect attempt
+            this.#connectSeq += 1;
             this.#connectPromise = null;
+            this.#teardownClient();
+        } else if (this.#connectPromise) {
+            return this.#connectPromise;
+        }
+
+        const seq = ++this.#connectSeq;
+        const attempt = this.#doConnect(seq, force, stickersPrompt).finally(() => {
+            if (this.#connectPromise === attempt) {
+                this.#connectPromise = null;
+            }
         });
-        return this.#connectPromise;
+        this.#connectPromise = attempt;
+        return attempt;
     }
 
-    async #doConnect(force: boolean, stickersPrompt?: string): Promise<WriterSnapshot> {
+    async #doConnect(seq: number, force: boolean, stickersPrompt?: string): Promise<WriterSnapshot> {
+        const isStale = (): boolean => this.#disposed || seq !== this.#connectSeq;
+
         if (force && this.#client) {
             this.#teardownClient();
         }
 
         const stored = await this.#deps.persistence.read();
+        if (isStale()) return this.getSnapshot();
         if (stored) {
             this.#savedRecord = {
                 activeSessionId: stored.activeSessionId,
@@ -650,15 +719,43 @@ export class AgySessionManager {
                 const config = this.#deps.getConfig();
                 const factory = this.#deps.spawnTransport ?? spawnAcpTransport;
                 const transport = factory(config.agyBinary, this.#deps.projectRoot);
-                const client = new AcpClient(transport, {
-                    onNotification: (method, params) => this.#handleNotification(method, params),
-                    onRequest: (req) => this.#handleServerRequest(req),
-                    onDisconnect: (reason) => this.#handleDisconnect(reason),
+                let client!: AcpClient;
+                client = new AcpClient(transport, {
+                    onNotification: (method, params) => {
+                        if (this.#client !== client) return;
+                        this.#handleNotification(method, params);
+                    },
+                    onRequest: (req) => {
+                        if (this.#client !== client) {
+                            try {
+                                client.respond(req.id, {outcome: {outcome: "cancelled"}});
+                            } catch {
+                                // ignore stale client respond error
+                            }
+                            return;
+                        }
+                        this.#handleServerRequest(req);
+                    },
+                    onDisconnect: (reason) => {
+                        if (this.#client !== client) return;
+                        this.#handleDisconnect(reason);
+                    },
                 });
                 this.#client = client;
                 await client.initialize();
+                if (isStale()) {
+                    try {
+                        client.close();
+                    } catch {
+                        // ignore
+                    }
+                    return this.getSnapshot();
+                }
                 this.#connected = true;
             } catch (error) {
+                if (isStale()) {
+                    throw error instanceof Error ? error : new Error(String(error));
+                }
                 this.#teardownClient();
                 const msg = error instanceof Error ? error.message : String(error);
                 this.#lastError = msg;
@@ -667,11 +764,14 @@ export class AgySessionManager {
                 this.#emitMeta();
                 throw new Error(msg);
             } finally {
-                this.#connecting = false;
+                if (!isStale()) {
+                    this.#connecting = false;
+                }
             }
         }
 
         await this.#refreshSessionListQuiet();
+        if (isStale()) return this.getSnapshot();
 
         const targetSession = this.#savedRecord.activeSessionId;
         const hidden = this.#hiddenSessionSet();
@@ -686,6 +786,7 @@ export class AgySessionManager {
                 await this.#activateLoadedSession(targetSession, this.#client);
                 return this.getSnapshot();
             } catch (error) {
+                if (isStale()) return this.getSnapshot();
                 this.#deps.logWarn("qwased123.agy-writer.resume-fallback", "恢复上次会话失败，改为新建会话", {
                     sessionId: targetSession,
                     error: error instanceof Error ? error.message : String(error),
@@ -693,21 +794,35 @@ export class AgySessionManager {
             }
         }
 
+        if (isStale()) return this.getSnapshot();
         if (!this.#client || this.#client.isClosed) {
             throw new Error(this.#lastError ?? "agy 进程在初始化会话前已断开");
         }
         return this.#createNewSessionOnClient(this.#client, stickersPrompt);
     }
 
-    #cancelActiveTurnForSwitch(): void {
-        if (this.#pendingPermission) {
+    #cancelAllPendingPermissions(emitEvent: boolean): void {
+        if (this.#pendingPermissions.length === 0) return;
+        const pending = this.#pendingPermissions;
+        this.#pendingPermissions = [];
+        for (const item of pending) {
             try {
-                this.#client?.respond(this.#pendingPermission.rawId, {outcome: {outcome: "cancelled"}});
+                this.#client?.respond(item.rawId, {outcome: {outcome: "cancelled"}});
             } catch {
                 // ignore
             }
-            this.#pendingPermission = null;
         }
+        if (emitEvent) {
+            this.#deps.emitEvent({
+                kind: "permission",
+                revision: this.#bumpRevision(),
+                pendingPermission: null,
+            });
+        }
+    }
+
+    #cancelActiveTurnForSwitch(): void {
+        this.#cancelAllPendingPermissions(false);
         if (
             (this.#turnStatus === "running" || this.#turnStatus === "waiting_permission") &&
             this.#activeSessionId &&
@@ -741,7 +856,7 @@ export class AgySessionManager {
         this.#messages = [];
         this.#activeAssistantId = null;
         this.#activeTurnStartedAt = 0;
-        this.#pendingPermission = null;
+        this.#pendingPermissions = [];
         this.#queuedMessages = [];
         this.#stagedImages.clear();
         this.#usage = null;
@@ -768,7 +883,7 @@ export class AgySessionManager {
         this.#messages = [];
         this.#activeAssistantId = null;
         this.#activeTurnStartedAt = 0;
-        this.#pendingPermission = null;
+        this.#pendingPermissions = [];
         this.#queuedMessages = [];
         this.#stagedImages.clear();
         this.#usage = null;
@@ -934,14 +1049,11 @@ export class AgySessionManager {
 
         const cleanPaths = [...new Set((attachedPaths ?? []).map((p) => p.trim()).filter(Boolean))];
 
+        const isTurnBusy =
+            this.#dispatching || this.#turnStatus === "running" || this.#turnStatus === "waiting_permission";
+
         // Handle local slash commands when idle and without images/files
-        if (
-            trimmed.startsWith("/") &&
-            images.length === 0 &&
-            cleanPaths.length === 0 &&
-            this.#turnStatus !== "running" &&
-            this.#turnStatus !== "waiting_permission"
-        ) {
+        if (trimmed.startsWith("/") && images.length === 0 && cleanPaths.length === 0 && !isTurnBusy) {
             const localHandled = await this.#tryHandleLocalSlashCommand(trimmed, options?.stickersPrompt);
             if (localHandled) {
                 return {
@@ -952,7 +1064,7 @@ export class AgySessionManager {
             }
         }
 
-        if (this.#turnStatus === "running" || this.#turnStatus === "waiting_permission") {
+        if (isTurnBusy) {
             if (options?.queueIfBusy === true) {
                 if (this.#queuedMessages.length >= MAX_QUEUED_MESSAGES) {
                     throw new Error("BUSY");
@@ -977,16 +1089,21 @@ export class AgySessionManager {
             throw new Error("BUSY");
         }
 
-        if (!this.#connected || !this.#client || this.#client.isClosed || !this.#activeSessionId) {
-            await this.connect(false, options?.stickersPrompt);
-        }
-        const client = this.#client;
-        const sessionId = this.#activeSessionId;
-        if (!client || client.isClosed || !sessionId) {
-            throw new Error("ACP 会话未就绪");
-        }
+        this.#dispatching = true;
+        try {
+            if (!this.#connected || !this.#client || this.#client.isClosed || !this.#activeSessionId) {
+                await this.connect(false, options?.stickersPrompt);
+            }
+            const client = this.#client;
+            const sessionId = this.#activeSessionId;
+            if (!client || client.isClosed || !sessionId) {
+                throw new Error("ACP 会话未就绪");
+            }
 
-        return this.#dispatchPromptNow(client, sessionId, trimmed, cleanPaths, images);
+            return await this.#dispatchPromptNow(client, sessionId, trimmed, cleanPaths, images);
+        } finally {
+            this.#dispatching = false;
+        }
     }
 
     async #tryHandleLocalSlashCommand(
@@ -1037,6 +1154,11 @@ export class AgySessionManager {
         const effectiveText = text || "请查看我发送的图片。";
         const fullPromptText = await this.#composePromptWithAttachments(effectiveText, cleanPaths);
 
+        // Guard against session switch / disconnect while reading attached workspace files
+        if (this.#disposed || this.#client !== client || client.isClosed || this.#activeSessionId !== sessionId) {
+            throw new Error("会话已切换或连接已断开，请重试");
+        }
+
         const blocks: AcpPromptBlock[] = [];
         const resolvedImages: ChatImageAttachment[] = [];
         for (const img of images) {
@@ -1055,6 +1177,9 @@ export class AgySessionManager {
                 byteSize: staged.byteSize,
                 ...(img.thumbDataUrl ? {thumbDataUrl: img.thumbDataUrl} : {}),
             });
+        }
+        if (!text && resolvedImages.length === 0 && cleanPaths.length === 0) {
+            throw new Error("INVALID_INPUT:图片附件已失效，请重新添加后再发送");
         }
         blocks.push({type: "text", text: fullPromptText});
 
@@ -1143,6 +1268,7 @@ export class AgySessionManager {
         blocks: ReadonlyArray<AcpPromptBlock>,
     ): Promise<void> {
         let shouldDrainQueue = false;
+        let isStillActiveTurn = false;
         try {
             const res = await client.prompt(sessionId, blocks);
             const target = this.#messages.find((m) => m.id === assistantId);
@@ -1163,14 +1289,22 @@ export class AgySessionManager {
                 });
             }
             if (this.#activeAssistantId === assistantId) {
+                isStillActiveTurn = true;
                 this.#activeAssistantId = null;
                 this.#activeTurnStartedAt = 0;
-                this.#turnStatus = "idle";
-                shouldDrainQueue = res.stopReason !== "cancelled";
-                this.#emitMeta();
+                this.#cancelAllPendingPermissions(true);
+                shouldDrainQueue = res.stopReason !== "cancelled" && this.#queuedMessages.length > 0;
+                if (!shouldDrainQueue) {
+                    this.#turnStatus = "idle";
+                    this.#emitMeta();
+                }
             }
-            await this.#refreshSessionListQuiet();
-            this.#emitMeta();
+            if (isStillActiveTurn && this.#client === client && !client.isClosed) {
+                await this.#refreshSessionListQuiet();
+                if (!shouldDrainQueue) {
+                    this.#emitMeta();
+                }
+            }
         } catch (error) {
             const errMsg = error instanceof Error ? error.message : String(error);
             const target = this.#messages.find((m) => m.id === assistantId);
@@ -1194,79 +1328,94 @@ export class AgySessionManager {
             if (this.#activeAssistantId === assistantId) {
                 this.#activeAssistantId = null;
                 this.#activeTurnStartedAt = 0;
+                this.#cancelAllPendingPermissions(true);
                 this.#lastError = errMsg;
                 this.#turnStatus = "error";
                 this.#emitMeta();
             }
         }
 
-        while (
-            shouldDrainQueue &&
-            !this.#disposed &&
-            this.#turnStatus === "idle" &&
-            this.#queuedMessages.length > 0 &&
-            this.#client &&
-            !this.#client.isClosed &&
-            this.#activeSessionId === sessionId
-        ) {
-            const next = this.#queuedMessages.shift()!;
-            this.#emitMeta();
+        if (shouldDrainQueue) {
+            this.#dispatching = true;
             try {
-                if (
-                    next.text.startsWith("/") &&
-                    next.attachedPaths.length === 0 &&
-                    next.imageAttachments.length === 0
+                let dispatchedNext = false;
+                while (
+                    !this.#disposed &&
+                    this.#queuedMessages.length > 0 &&
+                    this.#client === client &&
+                    !client.isClosed &&
+                    this.#activeSessionId === sessionId
                 ) {
-                    const handledLocally = await this.#tryHandleLocalSlashCommand(next.text);
-                    if (handledLocally) {
-                        continue;
+                    const next = this.#queuedMessages.shift()!;
+                    this.#emitMeta();
+                    try {
+                        if (
+                            next.text.startsWith("/") &&
+                            next.attachedPaths.length === 0 &&
+                            next.imageAttachments.length === 0
+                        ) {
+                            const handledLocally = await this.#tryHandleLocalSlashCommand(next.text);
+                            if (handledLocally) {
+                                continue;
+                            }
+                        }
+                        if (
+                            this.#disposed ||
+                            this.#client !== client ||
+                            client.isClosed ||
+                            this.#activeSessionId !== sessionId
+                        ) {
+                            break;
+                        }
+                        await this.#dispatchPromptNow(
+                            client,
+                            sessionId,
+                            next.text,
+                            next.attachedPaths,
+                            next.imageAttachments,
+                        );
+                        dispatchedNext = true;
+                        break;
+                    } catch (error) {
+                        const msg = error instanceof Error ? error.message : String(error);
+                        if (msg.startsWith("INVALID_INPUT:")) {
+                            // Skip invalidated queued item (e.g. evicted images) and continue draining
+                            continue;
+                        }
+                        this.#lastError = msg;
+                        this.#turnStatus = "error";
+                        this.#emitMeta();
+                        dispatchedNext = true;
+                        break;
                     }
                 }
-                await this.#dispatchPromptNow(
-                    this.#client,
-                    sessionId,
-                    next.text,
-                    next.attachedPaths,
-                    next.imageAttachments,
-                );
-                break;
-            } catch (error) {
-                this.#lastError = error instanceof Error ? error.message : String(error);
-                this.#turnStatus = "error";
-                this.#emitMeta();
-                break;
+                if (!dispatchedNext && !this.#disposed && this.#activeAssistantId === null && this.#turnStatus === "running") {
+                    this.#turnStatus = "idle";
+                    this.#emitMeta();
+                }
+            } finally {
+                this.#dispatching = false;
             }
         }
     }
 
     async cancelTurn(): Promise<boolean> {
         if (!this.#client || this.#client.isClosed || !this.#activeSessionId) return false;
-        if (this.#pendingPermission) {
-            try {
-                this.#client.respond(this.#pendingPermission.rawId, {outcome: {outcome: "cancelled"}});
-            } catch {
-                // ignore
-            }
-            this.#pendingPermission = null;
-            this.#deps.emitEvent({
-                kind: "permission",
-                revision: this.#bumpRevision(),
-                pendingPermission: null,
-            });
-        }
+        this.#cancelAllPendingPermissions(true);
         this.#client.cancel(this.#activeSessionId);
         return true;
     }
 
     async replyPermission(requestId: string, optionId: string): Promise<boolean> {
         if (!this.#client || this.#client.isClosed) return false;
-        if (!this.#pendingPermission || this.#pendingPermission.payload.requestId !== requestId) {
+        const idx = this.#pendingPermissions.findIndex((p) => p.payload.requestId === requestId);
+        if (idx === -1) {
             return false;
         }
-        const rawId = this.#pendingPermission.rawId;
-        this.#pendingPermission = null;
-        this.#turnStatus = "running";
-        this.#client.respond(rawId, {
+        const [entry] = this.#pendingPermissions.splice(idx, 1);
+        const nextPending = this.#pendingPermissions[0]?.payload ?? null;
+        this.#turnStatus = nextPending ? "waiting_permission" : "running";
+        this.#client.respond(entry.rawId, {
             outcome: {
                 outcome: "selected",
                 optionId,
@@ -1275,7 +1424,7 @@ export class AgySessionManager {
         this.#deps.emitEvent({
             kind: "permission",
             revision: this.#bumpRevision(),
-            pendingPermission: null,
+            pendingPermission: nextPending,
         });
         this.#emitMeta();
         return true;
@@ -1338,17 +1487,19 @@ export class AgySessionManager {
     }
 
     #teardownClient(): void {
-        if (this.#client) {
+        const oldClient = this.#client;
+        // Clear reference first so async exit callbacks from oldClient are ignored
+        this.#client = null;
+        if (oldClient) {
             try {
-                this.#client.close();
+                oldClient.close();
             } catch {
                 // ignore
             }
-            this.#client = null;
         }
         this.#connected = false;
         this.#connecting = false;
-        this.#pendingPermission = null;
+        this.#pendingPermissions = [];
         this.#activeAssistantId = null;
         this.#activeTurnStartedAt = 0;
     }
@@ -1519,14 +1670,17 @@ export class AgySessionManager {
                 kind: o.kind,
             })),
         };
-        this.#pendingPermission = {rawId: req.id, payload: pending};
+        const wasEmpty = this.#pendingPermissions.length === 0;
+        this.#pendingPermissions.push({rawId: req.id, payload: pending});
         this.#turnStatus = "waiting_permission";
-        this.#deps.emitEvent({
-            kind: "permission",
-            revision: this.#bumpRevision(),
-            pendingPermission: pending,
-        });
-        this.#emitMeta();
+        if (wasEmpty) {
+            this.#deps.emitEvent({
+                kind: "permission",
+                revision: this.#bumpRevision(),
+                pendingPermission: pending,
+            });
+            this.#emitMeta();
+        }
     }
 
     #handleNotification(method: string, params: unknown): void {
@@ -1801,8 +1955,8 @@ export class AgySessionManager {
         this.#client = null;
         this.#connected = false;
         this.#connecting = false;
-        if (this.#pendingPermission) {
-            this.#pendingPermission = null;
+        if (this.#pendingPermissions.length > 0) {
+            this.#pendingPermissions = [];
             this.#deps.emitEvent({
                 kind: "permission",
                 revision: this.#bumpRevision(),
