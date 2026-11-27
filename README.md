@@ -41,7 +41,20 @@ bun run build
 nbook plugin install ./dist
 ```
 
-开发调试可使用 `bun run dev` 生成带时间戳的开发版本号，重复执行 `nbook plugin install ./dist` 覆盖升级后重启 NeuroBook。
+## 更新方法
+
+新版本发布（版本号递增）时，**无需卸载旧版**，直接重新安装新版 `dist` 目录即可自动触发升级，原有插件配置与各作品的会话记录会自动保留：
+
+- **预构建包更新**：从 Release 或 GitHub Actions 下载新版 `dist` 压缩包并解压，重新执行 `nbook plugin install /path/to/dist`（或在 NeuroBook「设置 → 插件 → 安装…」中选择解压后的目录）。
+- **源码构建更新**：
+  ```bash
+  git pull
+  bun install
+  bun run build
+  nbook plugin install ./dist
+  ```
+- **生效方式**：安装升级后**完全重启 NeuroBook** 生效（旧版本目录会在重启切换后自动清理）。
+- **开发调试覆写**：若本地改了代码但未提升正式版本号，请使用 `bun run dev` 生成带时间戳的开发版本号，再执行 `nbook plugin install ./dist` 并重启（同版本号会被 NeuroBook 拒绝）。
 
 ## 设置项说明
 
