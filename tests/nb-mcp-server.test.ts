@@ -10,7 +10,9 @@ import {
     NB_MCP_TOOLS,
     startNeuroBookMcpBridge,
 } from "../backend/nb-mcp-server";
+import {NB_CANON_TOOLS, NB_PLOT_TOOLS} from "../backend/nb-world-tools";
 import {buildWritingSystemPrompt} from "../backend/prompt-builder";
+import type {WorldBridgeClient, WorldCallResult} from "../backend/world-bridge";
 
 function createFakeWorkspaceFiles() {
     const fileContents = new Map<string, string>([
@@ -108,6 +110,7 @@ describe("prompt-builder", () => {
             customSystemPrompt: "自定义提示",
             stickersPrompt: "<stickers>\n:cat/hi:\n</stickers>",
             mcpEnabled: true,
+            worldToolsEnabled: true,
         });
 
         assert.deepEqual(built.rulesLoaded, {userRules: true, bookRules: true});
@@ -116,6 +119,8 @@ describe("prompt-builder", () => {
         assert.match(built.prompt, /<book_rules source="project:\/\/AGENTS\.md">/);
         assert.match(built.prompt, /主角名叫林渊/);
         assert.match(built.prompt, /<neurobook_tools>/);
+        assert.match(built.prompt, /<neurobook_world_tools>/);
+        assert.match(built.prompt, /nb_canon_write/);
         assert.match(built.prompt, /:cat\/hi:/);
     });
 });
@@ -225,5 +230,212 @@ describe("nb-mcp-server & applyContentToChapter", () => {
             bridge.dispose();
         }
         assert.equal(existsSync(scriptPath), false);
+    });
+
+    it("exposes and executes canon & plot MCP tools through WorldBridgeClient", async () => {
+        const {files} = createFakeWorkspaceFiles();
+        const canonCalls: Array<{method: string; params: Record<string, unknown>; isWrite: boolean}> = [];
+        const plotCalls: Array<{method: string; params: Record<string, unknown>}> = [];
+
+        const mockBridge: WorldBridgeClient = {
+            canonAvailable: true,
+            plotAvailable: true,
+            async canonCall<T = unknown>(
+                method: string,
+                params: Record<string, unknown>,
+                isWrite = false,
+            ): Promise<WorldCallResult<T>> {
+                canonCalls.push({method, params, isWrite});
+                switch (method) {
+                    case "chapters":
+                        return {ok: true, value: {items: [{id: "ch1", index: 1, title: "第一章"}]} as T};
+                    case "components":
+                        return {
+                            ok: true,
+                            value: {
+                                items: [
+                                    {
+                                        id: "nbook.canon.person",
+                                        label: "人物",
+                                        namespace: "character",
+                                        fields: [
+                                            {id: "性格", label: "性格", kind: "text"},
+                                            {id: "状态", label: "状态", kind: "text"},
+                                        ],
+                                    },
+                                    {
+                                        id: "nbook.plot.foreshadow",
+                                        label: "伏笔",
+                                        namespace: "fs",
+                                        fields: [
+                                            {id: "种类", label: "种类", kind: "enum", options: ["setupPayoff", "mystery"]},
+                                            {id: "重要程度", label: "重要程度", kind: "enum", options: ["main", "side", "minor"]},
+                                        ],
+                                    },
+                                ],
+                            } as T,
+                        };
+                    case "lines":
+                        return {ok: true, value: {items: [{id: "main", name: "主线"}]} as T};
+                    case "findEntries":
+                        return {
+                            ok: true,
+                            value: {
+                                version: 5,
+                                inputDigest: "abcdef1234567890",
+                                items: [{id: "e1", name: "林渊", kind: "人物", appeared: true}],
+                            } as T,
+                        };
+                    case "entry":
+                        return {
+                            ok: true,
+                            value: {
+                                version: 5,
+                                inputDigest: "abcdef1234567890",
+                                view: {
+                                    name: "林渊",
+                                    summary: "主角",
+                                    aliases: ["阿渊"],
+                                    appeared: true,
+                                    namespaces: {
+                                        character: {
+                                            fields: {
+                                                性格: {value: "冷静"},
+                                                状态: {value: "正常"},
+                                            },
+                                        },
+                                    },
+                                },
+                                declarations: {
+                                    character: [
+                                        {id: "性格", label: "性格", kind: "text"},
+                                        {id: "状态", label: "状态", kind: "text"},
+                                    ],
+                                },
+                            } as T,
+                        };
+                    case "editEntries":
+                        return {
+                            ok: true,
+                            value: {revision: "rev-6", version: 6, repeated: false} as T,
+                        };
+                    case "revision":
+                        return {
+                            ok: true,
+                            value: {
+                                revision: {
+                                    idMap: {"tmp:fs1": "e2"},
+                                    impact: {values: [], broken: [], pendingAdded: [], pendingResolved: []},
+                                },
+                            } as T,
+                        };
+                    default:
+                        return {ok: false, failure: {code: "unknown-method", detail: method}};
+                }
+            },
+            async plotCall<T = unknown>(
+                method: string,
+                params: Record<string, unknown>,
+            ): Promise<WorldCallResult<T>> {
+                plotCalls.push({method, params});
+                return {ok: true, value: {version: 6, items: [{id: "e2", stage: "planted"}]} as T};
+            },
+        };
+
+        const listRes = await handleMcpRpcMessage(files, {jsonrpc: "2.0", id: 10, method: "tools/list"}, mockBridge);
+        const listedTools = (listRes?.result as {tools: Array<{name: string}>}).tools;
+        assert.equal(listedTools.length, NB_MCP_TOOLS.length + NB_CANON_TOOLS.length + NB_PLOT_TOOLS.length);
+        assert.ok(listedTools.some((t) => t.name === "nb_canon_write"));
+        assert.ok(listedTools.some((t) => t.name === "nb_plot_query"));
+
+        // Schema inspection
+        const schemaRes = await handleMcpRpcMessage(
+            files,
+            {jsonrpc: "2.0", id: 11, method: "tools/call", params: {name: "nb_canon_schema", arguments: {}}},
+            mockBridge,
+        );
+        const schemaText = (schemaRes?.result as {content: Array<{text: string}>}).content[0].text;
+        assert.match(schemaText, /伏笔/);
+        assert.match(schemaText, /第 1 章/);
+
+        // Read entry and verify version stamp
+        const readRes = await handleMcpRpcMessage(
+            files,
+            {jsonrpc: "2.0", id: 12, method: "tools/call", params: {name: "nb_canon_read", arguments: {entry: "林渊"}}},
+            mockBridge,
+        );
+        const readText = (readRes?.result as {content: Array<{text: string}>}).content[0].text;
+        assert.match(readText, /版本：5·abcdef123456/);
+        assert.match(readText, /冷静/);
+
+        // Create a plot foreshadow entry (no version needed for create-only batch)
+        const createRes = await handleMcpRpcMessage(
+            files,
+            {
+                jsonrpc: "2.0",
+                id: 13,
+                method: "tools/call",
+                params: {
+                    name: "nb_canon_write",
+                    arguments: {
+                        title: "新建青铜剑伏笔",
+                        edits: [
+                            {
+                                op: "create",
+                                key: "fs1",
+                                name: "青铜剑上的裂纹",
+                                kind: "伏笔",
+                                components: ["伏笔"],
+                                fields: {"伏笔.种类": "mystery", "伏笔.重要程度": "main"},
+                                text: "第一章剑身暗现裂纹。",
+                            },
+                        ],
+                    },
+                },
+            },
+            mockBridge,
+        );
+        assert.equal((createRes?.result as {isError?: boolean}).isError, undefined);
+        const createText = (createRes?.result as {content: Array<{text: string}>}).content[0].text;
+        assert.match(createText, /已写入：修订 rev-6，版本 6/);
+        assert.match(createText, /fs1 → e2/);
+
+        const editCall = canonCalls.find((c) => c.method === "editEntries");
+        assert.ok(editCall);
+        assert.equal(editCall.isWrite, true);
+        const sentInput = (editCall.params as {input: {ops: Array<{entry: {components: Array<{type: string; fields: Record<string, unknown>}>}}>}}).input;
+        assert.equal(sentInput.ops[0].entry.components[0].type, "nbook.plot.foreshadow");
+        assert.equal(sentInput.ops[0].entry.components[0].fields["种类"], "mystery");
+
+        // Update existing entry with story intent & version stamp
+        const storyRes = await handleMcpRpcMessage(
+            files,
+            {
+                jsonrpc: "2.0",
+                id: 14,
+                method: "tools/call",
+                params: {
+                    name: "nb_canon_write",
+                    arguments: {
+                        title: "第一章林渊受伤",
+                        version: "5·abcdef123456",
+                        intent: "story",
+                        at: {chapter: 1, edge: "end"},
+                        edits: [{op: "set", entry: "林渊", field: "人物.状态", value: "左臂轻伤"}],
+                    },
+                },
+            },
+            mockBridge,
+        );
+        assert.equal((storyRes?.result as {isError?: boolean}).isError, undefined);
+
+        // Plot ledger query
+        const plotRes = await handleMcpRpcMessage(
+            files,
+            {jsonrpc: "2.0", id: 15, method: "tools/call", params: {name: "nb_plot_query", arguments: {kind: "ledger"}}},
+            mockBridge,
+        );
+        assert.equal((plotRes?.result as {isError?: boolean}).isError, undefined);
+        assert.equal(plotCalls[0].method, "ledger");
     });
 });

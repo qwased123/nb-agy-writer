@@ -31,6 +31,15 @@ const NEUROBOOK_MCP_GUIDANCE = `<neurobook_tools>
 - 修改已有章节正文既可直接用文件编辑工具，也可配合目录工具查看结构。
 </neurobook_tools>`;
 
+const NEUROBOOK_WORLD_GUIDANCE = `<neurobook_world_tools>
+当前会话已同时挂载 NeuroBook 设定面板（World Engine）与剧情面板（Plot）MCP 工具：
+- 查看可用设定组与章节编号：调用 nb_canon_schema（返回人物、面板、知识点、知情、伏笔、目标、态度等设定组字段定义与章节列表）。
+- 查询和读取设定/剧情条目：调用 nb_canon_lookup / nb_canon_tree / nb_canon_read（修改已有条目前先读出第一行的 version 版本戳）。
+- 写入设定或剧情：调用 nb_canon_write（支持新建/修改/删除/还原条目、增减设定组与字段、增删主文字块；写入剧情面板中的伏笔、知识点、知情、目标、态度条目同样使用 nb_canon_write，记录某章发生的剧情变化时传 intent: "story" 与章节位置 at）。
+- 聚合查询剧情状态：调用 nb_plot_query（查伏笔台账 ledger、目标 goals、人物知情 knowing、人物经历 experience、写前检查 beforeWriting、待决事项 decisionsFor、目标冲突 conflicts、剧情变更 changes）。
+- 严禁直接用文件工具修改磁盘上的 .nbook/world/ 或 .nbook/storage.sqlite 内部文件，所有设定与剧情改动必须通过上述工具完成。
+</neurobook_world_tools>`;
+
 async function readRulesFile(
     files: WorkspaceFiles,
     address: "user://AGENTS.md" | "project://AGENTS.md",
@@ -74,6 +83,7 @@ export async function buildWritingSystemPrompt(options: {
     readonly customSystemPrompt: string;
     readonly stickersPrompt?: string | null;
     readonly mcpEnabled: boolean;
+    readonly worldToolsEnabled?: boolean;
     readonly signal?: AbortSignal;
 }): Promise<BuiltSystemPrompt> {
     const [userRules, bookRules] = await Promise.all([
@@ -91,6 +101,9 @@ export async function buildWritingSystemPrompt(options: {
 
     if (options.mcpEnabled) {
         sections.push(NEUROBOOK_MCP_GUIDANCE);
+        if (options.worldToolsEnabled) {
+            sections.push(NEUROBOOK_WORLD_GUIDANCE);
+        }
     }
 
     if (options.stickersPrompt?.trim()) {

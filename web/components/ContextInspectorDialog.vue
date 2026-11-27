@@ -103,7 +103,7 @@ function formatTokens(n: number): string {
                         size="sm"
                         dot
                     >
-                        {{ props.meta.mcpEnabled ? 'NeuroBook 目录树 MCP 已启用' : 'MCP 未启用' }}
+                        {{ props.meta.mcpEnabled ? 'NeuroBook 工作区 / 设定 / 剧情 MCP 已启用' : 'MCP 未启用' }}
                     </Badge>
                     <Badge
                         :tone="props.meta.rulesLoaded?.userRules ? 'accent' : 'neutral'"

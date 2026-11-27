@@ -5,7 +5,9 @@ NeuroBook 插件（ID：`qwased123.agy-writer`）：通过本机 `agy acp --stdi
 ## 主要功能
 
 - **作品绑定工作区**：自动绑定当前打开的作品根目录，支持流式输出、思考过程折叠、工具调用归组与内嵌 Diff 对比（支持单文件多处修改翻页查看）。
-- **NeuroBook 合规目录树 MCP 工具**：通过仅绑定 `127.0.0.1` 的回环 MCP 桥接（每次启动生成 32 字节随机 Bearer Token），向 `agy` 提供 8 个目录树工具（`nb_list_tree`、`nb_create_chapter`、`nb_rename_item`、`nb_reorder_items`、`nb_update_display`、`nb_include_or_drop`、`nb_move_items`、`nb_word_count`），建章改名同步更新书架目录清单，不产生未列入项。
+- **NeuroBook 合规工作区、设定与剧情 MCP 工具**：通过仅绑定 `127.0.0.1` 的回环 MCP 桥接（每次启动生成 32 字节随机 Bearer Token），向 `agy` 提供：
+  - 8 个目录树/章节工具（`nb_list_tree`、`nb_create_chapter`、`nb_rename_item`、`nb_reorder_items`、`nb_update_display`、`nb_include_or_drop`、`nb_move_items`、`nb_word_count`），建章改名同步更新书架目录清单；
+  - 6 个设定面板（World Engine）与剧情面板（Plot）工具（`nb_canon_schema`、`nb_canon_lookup`、`nb_canon_tree`、`nb_canon_read`、`nb_canon_write`、`nb_plot_query`），支持规范读写人物/设定条目、伏笔/知识点/知情/目标/态度及按章剧情变化（带版本校验与作者可撤销记录，无需直接操作 `.nbook/` 内部文件）。
 - **写作规范自动注入**：自动读取 `user://AGENTS.md` 与 `project://AGENTS.md`（单文件上限 32 KiB），配合插件自定义系统提示词注入新会话。
 - **多模态与快捷交互**：
   - 支持粘贴、拖拽、选择图片自动压缩发送（单张上限 700 KB）；

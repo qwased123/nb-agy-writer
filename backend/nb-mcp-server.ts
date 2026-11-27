@@ -9,6 +9,13 @@ import type {WorkspaceFiles} from "@notnotype/nb-plugin-sdk/files";
 
 import type {ApplyChapterResult, WorkspaceDirEntry} from "../shared/contracts";
 import type {AcpMcpServerConfig} from "./acp-client";
+import {
+    executeNeuroBookWorldTool,
+    listWorldMcpTools,
+    NB_WORLD_TOOL_NAMES,
+} from "./nb-world-tools";
+import type {McpToolDef} from "./nb-world-tools";
+import type {WorldBridgeClient} from "./world-bridge";
 
 const SKIP_DIRS = new Set([".nbook", ".git", "node_modules", ".staging", "dist"]);
 const RESERVED_PATH_SEGMENTS = new Set([".nbook", ".git"]);
@@ -208,19 +215,6 @@ export async function applyContentToChapter(
         mode: "overwrite",
         charsWritten: input.content.length,
     };
-}
-
-interface McpToolAnnotations {
-    readonly readOnlyHint?: boolean;
-    readonly destructiveHint?: boolean;
-    readonly idempotentHint?: boolean;
-}
-
-interface McpToolDef {
-    readonly name: string;
-    readonly description: string;
-    readonly inputSchema: Record<string, unknown>;
-    readonly annotations?: McpToolAnnotations;
 }
 
 export const NB_MCP_TOOLS: ReadonlyArray<McpToolDef> = [
@@ -698,6 +692,7 @@ async function readRequestBody(req: IncomingMessage): Promise<string> {
 export async function handleMcpRpcMessage(
     files: WorkspaceFiles,
     rawMsg: Record<string, unknown>,
+    worldBridge?: WorldBridgeClient | null,
 ): Promise<Record<string, unknown> | null> {
     const id = rawMsg.id;
     const method = typeof rawMsg.method === "string" ? rawMsg.method : "";
@@ -723,7 +718,7 @@ export async function handleMcpRpcMessage(
                 },
                 serverInfo: {
                     name: "neurobook-workspace",
-                    version: "0.4.1",
+                    version: "0.4.2",
                 },
             },
         };
@@ -734,11 +729,14 @@ export async function handleMcpRpcMessage(
     }
 
     if (method === "tools/list") {
+        if (worldBridge?.ensureProbed) {
+            await worldBridge.ensureProbed();
+        }
         return {
             jsonrpc: "2.0",
             id,
             result: {
-                tools: NB_MCP_TOOLS,
+                tools: [...NB_MCP_TOOLS, ...listWorldMcpTools(worldBridge)],
             },
         };
     }
@@ -746,7 +744,15 @@ export async function handleMcpRpcMessage(
     if (method === "tools/call") {
         const params = (rawMsg.params ?? {}) as {name?: unknown; arguments?: unknown};
         const toolName = typeof params.name === "string" ? params.name : "";
-        const result = await executeNeuroBookTool(files, toolName, params.arguments);
+        let result;
+        if (NB_WORLD_TOOL_NAMES.has(toolName)) {
+            if (worldBridge?.ensureProbed) {
+                await worldBridge.ensureProbed();
+            }
+            result = await executeNeuroBookWorldTool(worldBridge, toolName, params.arguments);
+        } else {
+            result = await executeNeuroBookTool(files, toolName, params.arguments);
+        }
         return {
             jsonrpc: "2.0",
             id,
@@ -766,7 +772,10 @@ export async function handleMcpRpcMessage(
     };
 }
 
-export async function startNeuroBookMcpBridge(files: WorkspaceFiles): Promise<NeuroBookMcpHandle> {
+export async function startNeuroBookMcpBridge(
+    files: WorkspaceFiles,
+    worldBridge?: WorldBridgeClient | null,
+): Promise<NeuroBookMcpHandle> {
     const token = randomBytes(32).toString("hex");
     const expectedAuth = `Bearer ${token}`;
 
@@ -784,7 +793,7 @@ export async function startNeuroBookMcpBridge(files: WorkspaceFiles): Promise<Ne
         try {
             const rawBody = await readRequestBody(req);
             const parsed = JSON.parse(rawBody) as Record<string, unknown>;
-            const reply = await handleMcpRpcMessage(files, parsed);
+            const reply = await handleMcpRpcMessage(files, parsed, worldBridge);
             if (reply === null) {
                 res.writeHead(204).end();
                 return;

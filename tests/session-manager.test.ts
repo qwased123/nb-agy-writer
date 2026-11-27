@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import {resolve} from "node:path";
 import {describe, it} from "node:test";
 
 import {AcpClient} from "../backend/acp-client";
@@ -59,8 +60,11 @@ function defaultHandlers() {
 
 describe("normalizeCwdPath & sanitizeProjectRelativePath", () => {
     it("decodes URL-encoded UTF-8 segments and compares Windows paths case-insensitively", () => {
-        assert.equal(normalizeCwdPath("/workspace/%E5%B0%8F%E8%AF%B4/book1"), "/workspace/小说/book1");
-        assert.equal(normalizeCwdPath("/workspace/小说/book1/"), "/workspace/小说/book1");
+        const expectedPosixBook1 =
+            process.platform === "win32" ? resolve("/workspace/小说/book1").toLowerCase() : "/workspace/小说/book1";
+        assert.equal(normalizeCwdPath("/workspace/%E5%B0%8F%E8%AF%B4/book1"), expectedPosixBook1);
+        assert.equal(normalizeCwdPath("/workspace/小说/book1/"), expectedPosixBook1);
+        assert.equal(normalizeCwdPath("C:\\Users\\%E5%B0%8F%E8%AF%B4\\Book1\\"), "c:/users/小说/book1");
         assert.equal(isSameProjectRoot("C:\\Users\\Author\\Book\\", "c:/Users/Author/Book"), true);
         assert.equal(toDisplayPath("C:\\Users\\Author\\Book\\chapters\\ch01.md", "c:\\Users\\Author\\Book"), "chapters/ch01.md");
     });

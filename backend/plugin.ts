@@ -7,6 +7,7 @@ import type {RecordHandle} from "@notnotype/nb-plugin-sdk/storage";
 
 import {
     agyBinarySetting,
+    agyWorldBridgeContract,
     agyWriterContract,
     bookAgentRecord,
     defaultModeSetting,
@@ -30,6 +31,8 @@ import {buildWritingSystemPrompt, detectRulesLoaded} from "./prompt-builder";
 import {AgySessionManager} from "./session-manager";
 import type {PersistenceAdapter, PluginRuntimeConfig} from "./session-manager";
 import {scanUserStickersPrompt} from "./stickers-prompt";
+import {agyServerBridgeEntry, currentProjectKey, unwrapBridgeResult} from "./world-bridge";
+import type {WorldBridgeClient} from "./world-bridge";
 
 export {sanitizeProjectRelativePath};
 
@@ -122,6 +125,7 @@ export const agyBackendPlugin = plugin.definition([
             {key: storageKey},
             {key: settingsKey},
             {key: diagnosticsKey},
+            {key: currentProjectKey, required: false},
         ],
         remoteProvides: [agyWriterContract],
         activate: async (context) => {
@@ -142,9 +146,80 @@ export const agyBackendPlugin = plugin.definition([
                 throw new Error(`无法打开书籍私有存储: ${opened.detail}`);
             }
 
+            let worldBridge: WorldBridgeClient | null = null;
+            try {
+                const resolvedProject = await context.services.resolve(currentProjectKey);
+                if (resolvedProject.status === "resolved" && resolvedProject.instance.id) {
+                    const projectId = resolvedProject.instance.id;
+                    const bridgeRemote = context.remote.use(agyWorldBridgeContract).at("server");
+                    let canonAvailable = false;
+                    let plotAvailable = false;
+                    let lastProbeAt = 0;
+                    let inflightProbe: Promise<void> | null = null;
+
+                    const ensureProbed = async (): Promise<void> => {
+                        if (canonAvailable && plotAvailable) return;
+                        const now = Date.now();
+                        if (lastProbeAt > 0 && now - lastProbeAt < 3000) return;
+                        if (inflightProbe) return inflightProbe;
+                        inflightProbe = (async () => {
+                            try {
+                                const probed = await bridgeRemote.probe({projectId}, {signal: context.signal, timeout: 3000});
+                                if (probed.ok) {
+                                    canonAvailable = probed.value.canonAvailable;
+                                    plotAvailable = probed.value.plotAvailable;
+                                }
+                            } catch {
+                                // graceful degradation if server bridge or canon is unavailable
+                            } finally {
+                                lastProbeAt = Date.now();
+                                inflightProbe = null;
+                            }
+                        })();
+                        return inflightProbe;
+                    };
+
+                    worldBridge = {
+                        get canonAvailable() {
+                            return canonAvailable;
+                        },
+                        get plotAvailable() {
+                            return plotAvailable;
+                        },
+                        ensureProbed,
+                        canonCall: async <T = unknown>(
+                            method: string,
+                            params: Record<string, unknown>,
+                            isWrite = false,
+                        ) => {
+                            const res = isWrite
+                                ? await bridgeRemote.canonWrite({projectId, method, params}, {signal: context.signal})
+                                : await bridgeRemote.canonRead({projectId, method, params}, {signal: context.signal});
+                            return unwrapBridgeResult<T>(res);
+                        },
+                        plotCall: async <T = unknown>(method: string, params: Record<string, unknown>) => {
+                            const res = await bridgeRemote.plotRead(
+                                {projectId, method, params},
+                                {signal: context.signal},
+                            );
+                            return unwrapBridgeResult<T>(res);
+                        },
+                    };
+                    await ensureProbed();
+                }
+            } catch (error) {
+                diagnostics.record({
+                    level: "warn",
+                    event: "qwased123.agy-writer.world-bridge-unavailable",
+                    message: "初始化设定/剧情工具桥接失败，降级为仅目录树工具模式",
+                    data: {error: error instanceof Error ? error.message : String(error)},
+                    source: {plugin: plugin.id, entry: "project"},
+                });
+            }
+
             let mcpBridge: NeuroBookMcpHandle | null = null;
             try {
-                mcpBridge = await startNeuroBookMcpBridge(files);
+                mcpBridge = await startNeuroBookMcpBridge(files, worldBridge);
             } catch (error) {
                 diagnostics.record({
                     level: "warn",
@@ -176,14 +251,17 @@ export const agyBackendPlugin = plugin.definition([
                 },
                 readStickersPromptFallback: () => scanUserStickersPrompt(files, context.signal),
                 detectRulesLoaded: () => detectRulesLoaded(files, context.signal),
-                buildSystemPrompt: ({customSystemPrompt, stickersPrompt, mcpEnabled}) =>
-                    buildWritingSystemPrompt({
+                buildSystemPrompt: async ({customSystemPrompt, stickersPrompt, mcpEnabled}) => {
+                    await worldBridge?.ensureProbed?.();
+                    return buildWritingSystemPrompt({
                         files,
                         customSystemPrompt,
                         stickersPrompt,
                         mcpEnabled,
+                        worldToolsEnabled: Boolean(worldBridge?.canonAvailable),
                         signal: context.signal,
-                    }),
+                    });
+                },
                 getMcpServers: () => (mcpBridge ? [mcpBridge.acpConfig] : []),
                 emitEvent: (event) => {
                     changed.emit(event);
@@ -412,4 +490,5 @@ export const agyBackendPlugin = plugin.definition([
             };
         },
     }),
+    agyServerBridgeEntry,
 ]);

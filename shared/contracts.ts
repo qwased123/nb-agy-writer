@@ -9,8 +9,8 @@ import {pluginText} from "@notnotype/nb-plugin-sdk/text";
 
 export const plugin = definePlugin({
     id: "qwased123.agy-writer",
-    version: "0.4.1",
-    locations: ["project", "browser"],
+    version: "0.4.2",
+    locations: ["project", "server", "browser"],
 });
 
 const text = pluginText<typeof import("../locales/zh-CN.json")>(plugin.id);
@@ -665,6 +665,81 @@ export const agyWriterContract = remoteService(plugin, {
         changed: {
             filter: Empty,
             payload: WriterStreamEventSchema,
+        },
+    },
+});
+
+const WorldBridgeFailureDetail = Type.Object(
+    {
+        code: Type.String(),
+        detail: Type.Optional(Type.String()),
+        failure: Type.Optional(Type.Unknown()),
+    },
+    {additionalProperties: false},
+);
+
+const WorldBridgeCallInput = Type.Object(
+    {
+        projectId: Type.String({minLength: 1}),
+        method: Type.String({minLength: 1}),
+        params: Type.Unknown(),
+    },
+    {additionalProperties: false},
+);
+
+/**
+ * Private server-side bridge for calling NeuroBook's internal `nbook.canon/world`
+ * and `nbook.plot/world` contracts (whose callers exclude `"project"`).
+ */
+export const agyWorldBridgeContract = remoteService(plugin, {
+    name: "world-bridge",
+    version: 1,
+    provider: "server",
+    callers: ["project"],
+    methods: {
+        probe: {
+            input: Type.Object({projectId: Type.String({minLength: 1})}, {additionalProperties: false}),
+            output: Type.Object(
+                {
+                    canonAvailable: Type.Boolean(),
+                    plotAvailable: Type.Boolean(),
+                },
+                {additionalProperties: false},
+            ),
+            effect: "read",
+            errors: {
+                "wrong-caller": ErrorDetail,
+            },
+        },
+        canonRead: {
+            input: WorldBridgeCallInput,
+            output: Type.Unknown(),
+            effect: "read",
+            errors: {
+                "wrong-caller": ErrorDetail,
+                "invalid-method": ErrorDetail,
+                "world-error": WorldBridgeFailureDetail,
+            },
+        },
+        canonWrite: {
+            input: WorldBridgeCallInput,
+            output: Type.Unknown(),
+            effect: "write",
+            errors: {
+                "wrong-caller": ErrorDetail,
+                "invalid-method": ErrorDetail,
+                "world-error": WorldBridgeFailureDetail,
+            },
+        },
+        plotRead: {
+            input: WorldBridgeCallInput,
+            output: Type.Unknown(),
+            effect: "read",
+            errors: {
+                "wrong-caller": ErrorDetail,
+                "invalid-method": ErrorDetail,
+                "world-error": WorldBridgeFailureDetail,
+            },
         },
     },
 });
