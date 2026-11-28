@@ -61,7 +61,9 @@ function defaultHandlers() {
 describe("normalizeCwdPath & sanitizeProjectRelativePath", () => {
     it("decodes URL-encoded UTF-8 segments and compares Windows paths case-insensitively", () => {
         const expectedPosixBook1 =
-            process.platform === "win32" ? resolve("/workspace/小说/book1").toLowerCase() : "/workspace/小说/book1";
+            process.platform === "win32"
+                ? resolve("/workspace/小说/book1").replace(/\\/g, "/").toLowerCase()
+                : "/workspace/小说/book1";
         assert.equal(normalizeCwdPath("/workspace/%E5%B0%8F%E8%AF%B4/book1"), expectedPosixBook1);
         assert.equal(normalizeCwdPath("/workspace/小说/book1/"), expectedPosixBook1);
         assert.equal(normalizeCwdPath("C:\\Users\\%E5%B0%8F%E8%AF%B4\\Book1\\"), "c:/users/小说/book1");
